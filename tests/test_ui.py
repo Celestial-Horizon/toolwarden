@@ -569,8 +569,9 @@ async def test_capped_read_stops_at_the_limit() -> None:
     from toolwarden.ui.routes import _read_capped
 
     class Body:
-        headers: dict[str, str] = {}
-        chunks_read = 0
+        def __init__(self) -> None:
+            self.headers: dict[str, str] = {}
+            self.chunks_read = 0
 
         async def stream(self):  # type: ignore[no-untyped-def]
             for _ in range(1000):
