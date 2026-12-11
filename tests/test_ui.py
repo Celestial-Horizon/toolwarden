@@ -451,3 +451,22 @@ def test_store_is_closed_on_shutdown(tmp_path: Path) -> None:
     for ui in build(tmp_path):
         store = ui.store
     assert store is not None and store.closed
+
+
+def test_sub_millisecond_overhead_is_not_shown_as_zero(signed_in: Ui) -> None:
+    signed_in.store.overview_value = Overview(10, 1, 0.0, 0.4, [])
+    html = signed_in.client.get("/ui").text
+    assert html.count("under 1 ms") == 2 and "0 ms" not in html.replace("under 1 ms", "")
+
+
+def test_policy_page_hides_credentials_in_upstream_urls(signed_in: Ui) -> None:
+    signed_in.policy_path.write_text(
+        POLICY.replace(
+            "http://web.test/mcp", "https://svc-user:s3cretpw@web.test/mcp?token=abc123&x=1"
+        ),
+        encoding="utf-8",
+    )
+    assert signed_in.client.post("/ui/policy/reload", headers=HX).status_code == 200
+    html = signed_in.client.get("/ui/policy").text
+    assert "web.test/mcp" in html
+    assert "s3cretpw" not in html and "abc123" not in html and "svc-user" not in html

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -62,7 +63,19 @@ router = APIRouter(prefix="/ui", include_in_schema=False)
 
 
 def _milliseconds(value: float | None) -> str:
-    return "n/a" if value is None else f"{round(value, 1):g} ms"
+    if value is None:
+        return "n/a"
+    # Latency is recorded in whole milliseconds, so a typical policy decision is stored as 0.
+    return "under 1 ms" if value < 1 else f"{round(value, 1):g} ms"
+
+
+_URL_USERINFO = re.compile(r"(?<=://)[^/\s@\"']+@")
+_URL_QUERY = re.compile(r"(https?://[^\s\"'?#]+)\?[^\s\"'#]*")
+
+
+def redact_urls(text: str) -> str:
+    """Hide what a URL may carry as a credential: the user-info part and the query string."""
+    return _URL_QUERY.sub(r"\1?[hidden]", _URL_USERINFO.sub("", text))
 
 
 def _plural(count: int, noun: str) -> str:
@@ -75,6 +88,7 @@ def _pretty_json(value: Any) -> str:
 
 templates.env.filters["ms"] = _milliseconds
 templates.env.filters["pretty_json"] = _pretty_json
+templates.env.filters["redact_urls"] = redact_urls
 templates.env.globals["decision_labels"] = DECISION_LABELS
 templates.env.globals["version"] = __version__
 
@@ -375,7 +389,7 @@ def _policy_context(request: Request, result: dict[str, Any] | None = None) -> d
     policy: PolicyEngine = request.app.state.proxy.policy
     path = _settings(request).policies_path
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")[:_MAX_POLICY_TEXT]
+        text = redact_urls(path.read_text(encoding="utf-8", errors="replace")[:_MAX_POLICY_TEXT])
     except OSError as exc:
         text = f"(could not read {path}: {type(exc).__name__})"
     document = policy.document

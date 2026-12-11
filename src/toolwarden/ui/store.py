@@ -36,8 +36,13 @@ WHERE created_at >= now() - interval '24 hours'
 _HOURS_SQL = """
 SELECT
     hours.hour AS hour,
-    count(logs.id) FILTER (WHERE logs.direction = 'request' AND logs.decision <> 'BLOCK')
-        AS allowed,
+    -- Every bar is as tall as the hour's calls: blocked on top, the rest below. A response
+    -- withheld by inspection is a block of a call whose request row says ALLOW.
+    greatest(
+        count(logs.id) FILTER (WHERE logs.direction = 'request')
+            - count(logs.id) FILTER (WHERE logs.decision = 'BLOCK'),
+        0
+    ) AS allowed,
     count(logs.id) FILTER (WHERE logs.decision = 'BLOCK') AS blocked
 FROM generate_series(
     date_trunc('hour', now()) - interval '23 hours', date_trunc('hour', now()), interval '1 hour'

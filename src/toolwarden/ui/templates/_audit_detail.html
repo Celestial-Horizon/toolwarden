@@ -20,7 +20,7 @@
   </dl>
   <div class="px-4 pb-4">
     <h3 class="text-sm font-medium">Recorded payload</h3>
-    <p class="text-sm text-muted">Credentials were redacted before this was stored.</p>
+    <p class="text-sm text-muted">Values of fields named like credentials (token, password, key) were redacted before this was stored. Other text is kept as sent.</p>
     <pre class="payload mt-2" tabindex="0">{{ row.payload | pretty_json }}</pre>
   </div>
 </article>

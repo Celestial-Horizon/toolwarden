@@ -39,7 +39,7 @@
       <thead><tr><th scope="col">Name</th><th scope="col">Upstream URL</th><th scope="col">Trust level</th></tr></thead>
       <tbody>
         {% for server in document.servers %}
-        <tr><td class="mono">{{ server.name }}</td><td class="mono">{{ server.upstream_url }}</td><td>{{ server.trust_level }}</td></tr>
+        <tr><td class="mono">{{ server.name }}</td><td class="mono">{{ server.upstream_url | redact_urls }}</td><td>{{ server.trust_level }}</td></tr>
         {% else %}
         <tr><td colspan="3" class="empty">No servers are defined, so the proxy forwards nothing.</td></tr>
         {% endfor %}
@@ -48,5 +48,6 @@
   </div>
 
   <h2 class="section-title mt-7 mb-2">Policy file</h2>
+  <p class="text-sm text-muted mb-2">User names, passwords and query strings in URLs are hidden here.</p>
   <pre class="payload" tabindex="0">{{ policy_text }}</pre>
 </div>

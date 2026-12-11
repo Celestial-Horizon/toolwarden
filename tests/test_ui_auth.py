@@ -45,3 +45,7 @@ def test_key_matches() -> None:
     assert not key_matches("nope", KEY)
     assert not key_matches("", KEY)
     assert not key_matches("ключ", KEY)  # non-ASCII input must not raise
+
+
+def test_absurdly_long_expiry_is_rejected_not_an_error() -> None:
+    assert not verify_session("9" * 5000 + ".abc", KEY, now=1.0)

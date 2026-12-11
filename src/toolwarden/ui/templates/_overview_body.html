@@ -12,6 +12,7 @@
   <div><dt>Proxy overhead, median</dt><dd>{{ overview.p50_ms | ms }}</dd></div>
   <div><dt>Proxy overhead, 99th percentile</dt><dd>{{ overview.p99_ms | ms }}</dd></div>
 </dl>
+<p class="text-sm text-muted mt-2 max-w-3xl">Proxy overhead is the time from receiving a call to the policy decision, recorded in whole milliseconds. Blocked counts calls stopped by a rule and responses withheld by inspection.</p>
 <section class="mt-8" aria-labelledby="timeline-title">
   <div class="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-1">
     <h2 id="timeline-title" class="section-title">Calls per hour</h2>

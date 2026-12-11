@@ -15,6 +15,7 @@ import time
 SESSION_COOKIE = "tw_admin"
 SESSION_TTL_SEC = 12 * 3600
 _CONTEXT = "toolwarden-ui-session:"
+_MAX_EXPIRY_DIGITS = 12
 
 
 def _sign(admin_key: str, expiry: int) -> str:
@@ -37,6 +38,8 @@ def verify_session(token: str | None, admin_key: str, *, now: float | None = Non
         return False
     expiry_text, separator, signature = token.partition(".")
     if not separator or not expiry_text.isascii() or not expiry_text.isdigit():
+        return False
+    if len(expiry_text) > _MAX_EXPIRY_DIGITS:
         return False
     expiry = int(expiry_text)
     expected = _sign(admin_key, expiry)
