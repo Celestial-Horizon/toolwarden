@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block title %}Audit log · ToolWarden{% endblock %}
+{% block content %}
+<h1 class="page-title">Audit log</h1>
+<form method="get" action="/ui/audit" class="flex flex-wrap items-end gap-3 mb-4">
+  <div>
+    <label for="f-server" class="block text-sm font-medium">Server</label>
+    <select id="f-server" name="server" class="field mt-1">
+      <option value="">All servers</option>
+      {% for name in servers %}<option value="{{ name }}"{% if name == filters.server %} selected{% endif %}>{{ name }}</option>{% endfor %}
+      {% if filters.server and filters.server not in servers %}<option value="{{ filters.server }}" selected>{{ filters.server }}</option>{% endif %}
+    </select>
+  </div>
+  <div>
+    <label for="f-decision" class="block text-sm font-medium">Decision</label>
+    <select id="f-decision" name="decision" class="field mt-1">
+      <option value="">All decisions</option>
+      {% for value in decisions %}<option value="{{ value }}"{% if value == filters.decision %} selected{% endif %}>{{ decision_labels[value] }}</option>{% endfor %}
+    </select>
+  </div>
+  <button type="submit" class="btn">Apply filters</button>
+  {% if filters.server or filters.decision or filters.before_id %}<a class="link pb-2" href="/ui/audit">Clear</a>{% endif %}
+  <p class="text-sm text-muted ml-auto pb-2">{% if filters.before_id %}Showing older calls. <a class="link" href="/ui/audit?{{ refresh_query | replace('before=' ~ filters.before_id, '') }}">Back to newest</a>{% else %}Newest first, refreshed every 3 seconds{% endif %}</p>
+</form>
+<div class="xl:grid xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)] xl:gap-6 xl:items-start">
+  <div class="overflow-x-auto bg-surface border border-rule">
+    <table class="log">
+      <thead>
+        <tr><th scope="col">Time (UTC)</th><th scope="col">Decision</th><th scope="col">Server</th><th scope="col">Call</th><th scope="col">Rule</th><th scope="col">Agent</th><th scope="col" class="num">ms</th></tr>
+      </thead>
+      <tbody id="rows" hx-get="/ui/partials/audit-rows{% if refresh_query %}?{{ refresh_query }}{% endif %}" hx-trigger="every 3s" hx-swap="innerHTML">
+        {% include "_audit_rows.html" %}
+      </tbody>
+    </table>
+  </div>
+  <aside id="detail" class="mt-6 xl:mt-0 xl:sticky xl:top-6" aria-live="polite">
+    <p class="text-sm text-muted">Select a call to read its details and the payload that was recorded.</p>
+  </aside>
+</div>
+{% if older_query %}<p class="mt-4"><a class="link" href="/ui/audit?{{ older_query }}">Show older calls</a></p>{% endif %}
+{% endblock %}

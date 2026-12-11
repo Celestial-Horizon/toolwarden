@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false,"allowScriptTags":false,"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"422","swap":true},{"code":"[45]..","swap":false,"error":true}]}'>
+  <title>{% block title %}ToolWarden{% endblock %}</title>
+  <link rel="stylesheet" href="/ui/static/app.css">
+  <script src="/ui/static/htmx.min.js" defer></script>
+</head>
+<body class="bg-paper text-ink antialiased">
+{% block body %}
+<div class="min-h-screen md:flex">
+  <nav class="rail md:w-52 md:shrink-0 md:min-h-screen bg-ink text-paper px-4 py-4 md:py-6 flex md:flex-col items-center md:items-stretch gap-1" aria-label="Main">
+    <a href="/ui" class="font-semibold tracking-tight text-lg mr-4 md:mr-0 md:mb-6 px-2">ToolWarden</a>
+    <a href="/ui" class="rail-link" {% if nav == "overview" %}aria-current="page"{% endif %}>Overview</a>
+    <a href="/ui/audit" class="rail-link" {% if nav == "audit" %}aria-current="page"{% endif %}>Audit log</a>
+    <a href="/ui/policy" class="rail-link" {% if nav == "policy" %}aria-current="page"{% endif %}>Policy</a>
+    <form method="post" action="/ui/logout" hx-post="/ui/logout" class="ml-auto md:ml-0 md:mt-auto">
+      <button type="submit" class="rail-link w-full text-left">Sign out</button>
+    </form>
+    <p class="hidden md:block text-xs text-paper/50 px-2 pt-3">Version {{ version }}</p>
+  </nav>
+  <main class="flex-1 min-w-0 px-5 py-6 md:px-10 md:py-8">
+    {% block content %}{% endblock %}
+  </main>
+</div>
+{% endblock %}
+</body>
+</html>

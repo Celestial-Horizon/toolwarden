@@ -1,0 +1,8 @@
+{% extends "base.html" %}
+{% block title %}Overview · ToolWarden{% endblock %}
+{% block content %}
+<h1 class="page-title">Last 24 hours</h1>
+<div id="overview" hx-get="/ui/partials/overview" hx-trigger="every 10s" hx-swap="innerHTML">
+  {% include "_overview_body.html" %}
+</div>
+{% endblock %}

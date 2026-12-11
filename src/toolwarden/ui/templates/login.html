@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}Sign in to ToolWarden{% endblock %}
+{% block body %}
+<main class="min-h-screen grid md:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
+  <section class="bg-ink text-paper px-8 py-10 md:px-14 md:py-16 flex flex-col justify-between gap-10">
+    <p class="font-semibold tracking-tight text-lg">ToolWarden</p>
+    <div>
+      <h1 class="text-3xl md:text-4xl font-semibold tracking-tight leading-tight">Every tool call your agents make passes this gate.</h1>
+      <p class="mt-4 text-paper/70 max-w-md">Sign in to see what was allowed, what was blocked and why, and to reload the policy that decides.</p>
+    </div>
+    <p class="text-xs text-paper/50">Version {{ version }}</p>
+  </section>
+  <section class="px-8 py-10 md:px-14 md:py-16 flex items-center">
+    <form method="post" action="/ui/login" class="w-full max-w-sm">
+      <label for="api_key" class="block font-medium">Admin API key</label>
+      <p id="api_key_hint" class="text-sm text-muted mt-1">The value of ADMIN_API_KEY on the proxy.</p>
+      <input id="api_key" name="api_key" type="password" required autofocus autocomplete="current-password"
+             aria-describedby="api_key_hint{% if error %} api_key_error{% endif %}" {% if error %}aria-invalid="true"{% endif %}
+             class="field mt-3 w-full">
+      {% if error %}<p id="api_key_error" role="alert" class="mt-2 text-sm text-block font-medium">{{ error }}</p>{% endif %}
+      <button type="submit" class="btn-primary mt-5">Sign in</button>
+    </form>
+  </section>
+</main>
+{% endblock %}

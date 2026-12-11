@@ -1,0 +1,17 @@
+{% if state != "ok" %}
+<tr><td colspan="7">{% include "_state.html" %}</td></tr>
+{% elif not rows %}
+<tr><td colspan="7" class="empty">No matching calls{% if filters.server or filters.decision %}. Try clearing the filters{% endif %}.</td></tr>
+{% else %}
+{% for row in rows %}
+<tr class="dec-{{ row.decision }}">
+  <td class="whitespace-nowrap"><a class="row-link" href="/ui/audit/{{ row.id }}" hx-get="/ui/audit/{{ row.id }}" hx-target="#detail" hx-swap="innerHTML">{{ row.created_at.strftime("%d %b %H:%M:%S") }}</a></td>
+  <td class="decision">{{ decision_labels.get(row.decision, row.decision) }}{% if row.direction == "response" %} <span class="text-muted font-normal">(response)</span>{% endif %}</td>
+  <td>{{ row.mcp_server }}</td>
+  <td class="mono">{{ row.tool_name or row.rpc_method }}</td>
+  <td class="mono">{{ row.matched_rule_id or "" }}</td>
+  <td>{{ row.agent_id }}</td>
+  <td class="num">{{ row.latency_total_ms }}</td>
+</tr>
+{% endfor %}
+{% endif %}

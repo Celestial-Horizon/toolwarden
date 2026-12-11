@@ -1,0 +1,27 @@
+{% if state != "ok" %}
+{% include "_state.html" %}
+{% elif not row %}
+<div class="notice" role="status"><p class="font-medium">That call is not in the audit log</p><p class="text-muted mt-1">It may have been removed. <a class="link" href="/ui/audit">Back to the audit log</a></p></div>
+{% else %}
+<article class="bg-surface border border-rule dec-{{ row.decision }} detail">
+  <header class="px-4 py-3 border-b border-rule">
+    <h2 class="section-title">{{ decision_labels.get(row.decision, row.decision) }}: <span class="mono">{{ row.tool_name or row.rpc_method }}</span> on {{ row.mcp_server }}</h2>
+    <p class="text-sm text-muted mt-1">{{ row.created_at.strftime("%d %b %Y %H:%M:%S") }} UTC, {{ row.direction }}</p>
+  </header>
+  <dl class="facts px-4 py-3">
+    <dt>Rule</dt><dd class="mono">{{ row.matched_rule_id or "none matched" }}</dd>
+    <dt>Severity</dt><dd>{{ row.severity }}</dd>
+    {% if row.ml_risk_score is not none %}<dt>Risk score</dt><dd>{{ "%.2f" | format(row.ml_risk_score) }}</dd>{% endif %}
+    <dt>Method</dt><dd class="mono">{{ row.rpc_method }}</dd>
+    <dt>Agent</dt><dd>{{ row.agent_id }}</dd>
+    <dt>Session</dt><dd class="mono">{{ row.session_id }}</dd>
+    <dt>Trace ID</dt><dd class="mono">{{ row.trace_id }}</dd>
+    <dt>Proxy time</dt><dd>{{ row.latency_total_ms }} ms</dd>
+  </dl>
+  <div class="px-4 pb-4">
+    <h3 class="text-sm font-medium">Recorded payload</h3>
+    <p class="text-sm text-muted">Credentials were redacted before this was stored.</p>
+    <pre class="payload mt-2" tabindex="0">{{ row.payload | pretty_json }}</pre>
+  </div>
+</article>
+{% endif %}

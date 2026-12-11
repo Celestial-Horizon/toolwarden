@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block title %}Admin UI is off{% endblock %}
+{% block body %}
+<main class="min-h-screen grid place-items-center px-6">
+  <div class="max-w-md">
+    <h1 class="text-2xl font-semibold tracking-tight">The admin UI is off</h1>
+    <p class="mt-3 text-muted">Set <code class="code">ADMIN_API_KEY</code> on the proxy and restart it. Without a key, nobody can sign in, so the UI shows nothing.</p>
+  </div>
+</main>
+{% endblock %}
