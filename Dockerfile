@@ -17,7 +17,9 @@ COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
 RUN pip install . \
     # The image must stay small: fail the build if a training-only dependency sneaks in.
-    && ! pip show torch transformers >/dev/null 2>&1
+    && ! pip show torch transformers >/dev/null 2>&1 \
+    # pip is not needed at runtime (about 13 MB).
+    && pip uninstall --yes pip
 
 # ---- runtime stage ---------------------------------------------------------------------------
 FROM python:3.12-slim

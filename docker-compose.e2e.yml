@@ -32,3 +32,9 @@ services:
     depends_on:
       mcp-upstream:
         condition: service_healthy
+    # docker-compose.yml asks for 4 CPUs; Docker refuses to start a container whose limit
+    # exceeds the CPUs the daemon has. run.sh sets this to min(4, daemon CPUs).
+    deploy:
+      resources:
+        limits:
+          cpus: "${E2E_PROXY_CPUS:-2.0}"
