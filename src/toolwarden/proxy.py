@@ -26,11 +26,13 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import Any
 
 import httpx
+from cachetools import TTLCache
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 
@@ -184,6 +186,8 @@ class McpProxy:
         self._registry = registry
         self._client = client
         self._audit = audit
+        # session id -> client label declared at initialize (a label for the audit log only)
+        self._session_clients: TTLCache[str, str] = TTLCache(maxsize=10_000, ttl=24 * 3600)
 
     # ------------------------------------------------------------------ policy
 
@@ -474,9 +478,9 @@ class McpProxy:
 
         content_type = upstream.headers.get("content-type", "")
         if content_type.lower().startswith("text/event-stream"):
-            self._audit_responses(call, verdicts, None, streamed=True)
+            self._remember_client(upstream, verdicts)
             return StreamingResponse(
-                self._relay(upstream),
+                self._relay(upstream, on_complete=partial(self._audit_stream, call, verdicts)),
                 status_code=upstream.status_code,
                 headers=self._response_headers(upstream, call, decoded=False),
             )
@@ -489,22 +493,58 @@ class McpProxy:
         finally:
             await upstream.aclose()
 
-        self._audit_responses(call, verdicts, body, streamed=False)
+        self._remember_client(upstream, verdicts)
+        self._audit_responses(call, verdicts, _parse_json_body(body))
         return Response(
             content=body,
             status_code=upstream.status_code,
             headers=self._response_headers(upstream, call, decoded=True),
         )
 
-    async def _relay(self, upstream: httpx.Response) -> AsyncIterator[bytes]:
-        """Forward the upstream body chunk by chunk; never buffers the stream."""
+    async def _relay(
+        self,
+        upstream: httpx.Response,
+        *,
+        on_complete: Callable[[bytes | None], None] | None = None,
+    ) -> AsyncIterator[bytes]:
+        """Forward the upstream body chunk by chunk; never holds a chunk back.
+
+        When ``on_complete`` is given, a copy of what was relayed (bounded by
+        ``_MAX_AUDITED_RESPONSE_BYTES``; ``None`` if larger) is handed to it once the stream
+        ends, so streamed responses reach the audit log without delaying the client.
+        """
+        copy: bytearray | None = bytearray() if on_complete is not None else None
         try:
             async for chunk in upstream.aiter_raw():
+                if copy is not None:
+                    if len(copy) + len(chunk) > _MAX_AUDITED_RESPONSE_BYTES:
+                        copy = None
+                    else:
+                        copy += chunk
                 yield chunk
         except httpx.HTTPError as exc:
             logger.warning("Upstream stream ended with an error: %r", exc)
         finally:
             await upstream.aclose()
+            if on_complete is not None:
+                on_complete(bytes(copy) if copy is not None else None)
+
+    def _audit_stream(self, call: _Call, verdicts: list[_Verdict], body: bytes | None) -> None:
+        self._audit_responses(call, verdicts, _parse_sse_body(body) if body is not None else None)
+
+    def _remember_client(self, upstream: httpx.Response, verdicts: list[_Verdict]) -> None:
+        """Remember which client opened a session, so later requests can be attributed.
+
+        Session-based MCP revisions declare ``clientInfo`` only in ``initialize``.
+        """
+        session_id = upstream.headers.get(SESSION_HEADER)
+        if not session_id:
+            return
+        declared = _declared_client(
+            [v.message for v in verdicts if v.message.get("method") == "initialize"]
+        )
+        if declared is not None:
+            self._session_clients[session_id] = declared
 
     # ----------------------------------------------------------------- replies
 
@@ -576,26 +616,19 @@ class McpProxy:
         )
 
     def _audit_responses(
-        self, call: _Call, verdicts: list[_Verdict], body: bytes | None, *, streamed: bool
+        self, call: _Call, verdicts: list[_Verdict], items: list[Any] | None
     ) -> None:
+        """Log one response row per inspected request. ``items`` are the upstream's JSON-RPC
+        messages, or ``None`` when the body was too large or not parseable."""
         inspected = [v for v in verdicts if v.inspected and is_request(v.message)]
         if not inspected:
             return
         by_id: dict[str, Any] = {}
-        if body is not None and len(body) <= _MAX_AUDITED_RESPONSE_BYTES:
-            try:
-                parsed = json.loads(body)
-            except ValueError:
-                parsed = None
-            for item in parsed if isinstance(parsed, list) else [parsed]:
-                if isinstance(item, dict) and "id" in item:
-                    by_id[json.dumps(item["id"])] = item
+        for item in items or []:
+            if isinstance(item, dict) and "id" in item and "method" not in item:
+                by_id[json.dumps(item["id"])] = item
         for verdict in inspected:
-            payload: Any
-            if streamed:
-                payload = {"streamed": True}
-            else:
-                payload = by_id.get(json.dumps(verdict.message.get("id")), {"unparsed": True})
+            payload = by_id.get(json.dumps(verdict.message.get("id")), {"unparsed": True})
             self._audit.log(
                 AuditEvent(
                     trace_id=call.trace_id,
@@ -616,10 +649,16 @@ class McpProxy:
     # ----------------------------------------------------------------- helpers
 
     def _new_call(self, server_name: str, request: Request) -> _Call:
+        session_id = request.headers.get(SESSION_HEADER) or "none"
+        agent_id = (
+            request.headers.get(AGENT_HEADER)
+            or self._session_clients.get(session_id)
+            or UNKNOWN_AGENT
+        )
         return _Call(
             server_name=server_name,
-            session_id=request.headers.get(SESSION_HEADER) or "none",
-            agent_id=request.headers.get(AGENT_HEADER) or UNKNOWN_AGENT,
+            session_id=session_id,
+            agent_id=agent_id,
             trace_id=uuid.uuid4(),
             started=time.perf_counter(),
         )
@@ -665,6 +704,33 @@ def _is_jsonrpc_message(message: Any) -> bool:
     if "method" in message:
         return isinstance(message["method"], str)
     return "result" in message or "error" in message
+
+
+def _parse_json_body(body: bytes) -> list[Any] | None:
+    if len(body) > _MAX_AUDITED_RESPONSE_BYTES:
+        return None
+    try:
+        parsed = json.loads(body)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, list) else [parsed]
+
+
+def _parse_sse_body(body: bytes) -> list[Any]:
+    """JSON payloads of the ``data:`` fields of a complete SSE body (non-JSON events skipped)."""
+    items: list[Any] = []
+    text = body.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    for event in text.split("\n\n"):
+        data = "\n".join(
+            line[5:].removeprefix(" ") for line in event.split("\n") if line.startswith("data:")
+        )
+        if not data:
+            continue
+        try:
+            items.append(json.loads(data))
+        except ValueError:
+            continue
+    return items
 
 
 def _declared_client(messages: list[JsonObject]) -> str | None:

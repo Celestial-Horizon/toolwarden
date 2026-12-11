@@ -635,6 +635,52 @@ def test_agent_label_falls_back_to_declared_client_info(h: Harness) -> None:
     ]
 
 
+def test_sse_response_is_audited_after_the_stream_ends(h: Harness) -> None:
+    sse = (
+        b": keep-alive\n\n"
+        b'event: message\ndata: {"jsonrpc":"2.0","method":"notifications/progress"}\n\n'
+        b'event: message\r\ndata: {"jsonrpc":"2.0","id":9,\r\ndata: "result":{"content":[{"type":"text","text":"streamed"}]}}\r\n\r\n'
+    )
+    h.upstream.respond = lambda request: httpx.Response(
+        200, stream=ChunkStream(sse[:30], sse[30:]), headers={"content-type": "text/event-stream"}
+    )
+
+    response = h.call("db", "query", {"sql": "SELECT 1"}, request_id=9)
+
+    assert response.content == sse
+    request_event, response_event = h.audit.events
+    assert response_event.direction == "response"
+    assert response_event.payload["result"]["content"][0]["text"] == "streamed"
+    assert response_event.trace_id == request_event.trace_id
+
+
+def test_session_is_attributed_to_the_client_that_initialized_it(h: Harness) -> None:
+    h.upstream.respond = lambda request: httpx.Response(
+        200, json={"jsonrpc": "2.0", "id": 1, "result": {}}, headers={"Mcp-Session-Id": "sess-77"}
+    )
+    h.rpc(
+        "db",
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"clientInfo": {"name": "cursor", "version": "3.0"}},
+        },
+    )
+
+    h.client.post(
+        "/mcp/db",
+        json=tool_call("query", {"sql": "SELECT 1"}),
+        headers={"Mcp-Session-Id": "sess-77"},
+    )
+    h.client.post(
+        "/mcp/db", json=tool_call("query", {"sql": "SELECT 1"}), headers={"Mcp-Session-Id": "other"}
+    )
+
+    labels = [(e.session_id, e.agent_id) for e in h.audit.events if e.direction == "request"]
+    assert labels == [("none", "cursor/3.0"), ("sess-77", "cursor/3.0"), ("other", "unknown")]
+
+
 def test_blocked_call_is_audited(h: Harness) -> None:
     h.call("db", "query", {"sql": "DROP TABLE t"})
 

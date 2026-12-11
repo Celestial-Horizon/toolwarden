@@ -92,6 +92,7 @@ def create_app(
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         cfg = settings or load_settings()
         # No-op when the host (uvicorn --log-config, tests) already configured logging.
+        logging.getLogger("httpx").setLevel(logging.WARNING)  # one INFO line per upstream call
         logging.basicConfig(
             level=cfg.log_level.upper(), format="%(asctime)s %(levelname)s %(name)s: %(message)s"
         )
