@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 from abc import ABC, abstractmethod
 from importlib.metadata import entry_points
+from typing import Any
 
 from pydantic import BaseModel
 
@@ -28,28 +29,28 @@ class ActionResult(BaseModel):
     decision: str
     blocked: bool
     reason: str | None = None
-    modified_arguments: dict | None = None
+    modified_arguments: dict[str, Any] | None = None
 
 
 class ActionHandler(ABC):
     """Base class for all action handlers, built-in and external."""
 
     @abstractmethod
-    async def handle(self, context: dict) -> ActionResult:
+    async def handle(self, context: dict[str, Any]) -> ActionResult:
         """Apply this action to the request described by ``context``."""
 
 
 class AllowActionHandler(ActionHandler):
     """Forwards the request to the upstream MCP server unchanged."""
 
-    async def handle(self, context: dict) -> ActionResult:
+    async def handle(self, context: dict[str, Any]) -> ActionResult:
         return ActionResult(decision="allow", blocked=False)
 
 
 class BlockActionHandler(ActionHandler):
     """Rejects the request before it reaches the upstream MCP server."""
 
-    async def handle(self, context: dict) -> ActionResult:
+    async def handle(self, context: dict[str, Any]) -> ActionResult:
         return ActionResult(
             decision="block",
             blocked=True,

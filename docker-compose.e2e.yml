@@ -1,0 +1,40 @@
+# End-to-end override: adds a real upstream MCP server and routes every server named in the
+# shipped policies.yaml to it (via network aliases), so no policy change is needed.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.e2e.yml up --build -d --wait
+#   python tests/e2e/run_e2e.py --database-url postgresql://toolwarden:toolwarden_secret_pass@localhost:5432/toolwarden --admin-key change_me_in_production
+#
+# or simply: tests/e2e/run.sh
+
+services:
+  mcp-upstream:
+    image: python:3.12-slim
+    container_name: toolwarden-e2e-upstream
+    command: >
+      sh -c "pip install --quiet --disable-pip-version-check 'mcp>=2'
+      && python /e2e/upstream_server.py --host 0.0.0.0 --port 8000"
+    volumes:
+      - ./tests/e2e:/e2e:ro
+    networks:
+      default:
+        aliases:
+          - mcp-postgres
+          - mcp-customer-api
+          - mcp-github
+          - mcp-gmail
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8000), 2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
+  mcp-proxy:
+    depends_on:
+      mcp-upstream:
+        condition: service_healthy
+    # docker-compose.yml asks for 4 CPUs; Docker refuses to start a container whose limit
+    # exceeds the CPUs the daemon has. run.sh sets this to min(4, daemon CPUs).
+    deploy:
+      resources:
+        limits:
+          cpus: "${E2E_PROXY_CPUS:-2.0}"

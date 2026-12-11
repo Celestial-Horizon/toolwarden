@@ -31,6 +31,9 @@ dev = [
     "ruff>=0.6.0",
     "mypy>=1.11.0",
 ]
+e2e = [
+    "mcp>=2.0.0",
+]
 
 [project.urls]
 Homepage = "https://github.com/Celestial-Horizon/toolwarden"
@@ -42,3 +45,17 @@ packages = ["src/toolwarden"]
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+files = ["src"]
+
+[[tool.mypy.overrides]]
+module = ["asyncpg.*", "yaml.*", "cachetools.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
