@@ -13,6 +13,7 @@ from toolwarden.stream_guard import (
     NullScorer,
     SseGuard,
     blocked_event,
+    scan_text,
 )
 
 MARKER = "IGNORE PREVIOUS INSTRUCTIONS"
@@ -289,3 +290,40 @@ def test_blocked_event_after_a_complete_event() -> None:
 def test_blocked_event_with_nothing_sent_yet() -> None:
     events = parse_sse(blocked_event({"error": "BLOCKED_BY_GUARDRAIL"}, after=b""))
     assert [name for name, _ in events] == ["error"]
+
+
+# ---------------------------------------------------------------- scan_text
+
+
+async def test_scan_text_uses_the_same_windows() -> None:
+    payload = "".join(f"{i:05d}" for i in range(2000))
+    scorer = KeywordScorer()
+    await scan_text(scorer, payload, threshold=0.85)
+
+    assert max(len(window) for window in scorer.windows) == 1800
+    for earlier, later in zip(scorer.windows, scorer.windows[1:], strict=False):
+        assert earlier[-400:] == later[:400]
+    assert scorer.windows[0][:5] == "00000" and scorer.windows[-1].endswith("01999")
+
+
+async def test_scan_text_blocks_an_injection_at_any_offset() -> None:
+    for offset in (0, 1390, 1795, 7000):
+        text = "a" * offset + MARKER + "b" * 3000
+        with pytest.raises(GuardrailBlocked) as blocked:
+            await scan_text(KeywordScorer(), text, threshold=0.85)
+        assert blocked.value.rule_id == "ml-guardrail" and blocked.value.score == 1.0
+
+
+async def test_scan_text_passes_clean_and_empty_text() -> None:
+    scorer = KeywordScorer()
+    await scan_text(scorer, "", threshold=0.85)
+    assert scorer.windows == []
+    await scan_text(scorer, "hello", threshold=0.85)
+    assert scorer.windows == ["hello"]
+
+
+async def test_scan_text_scorer_failure() -> None:
+    with pytest.raises(GuardrailBlocked) as blocked:
+        await scan_text(BrokenScorer(), "anything", threshold=0.85)
+    assert blocked.value.rule_id == "ml-guardrail-unavailable"
+    await scan_text(BrokenScorer(), "anything", threshold=0.85, fail_open=True)

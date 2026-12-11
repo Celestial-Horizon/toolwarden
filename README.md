@@ -45,12 +45,13 @@ configuration.
   `curl -X POST -H "X-Admin-Api-Key: $ADMIN_API_KEY" http://localhost:8080/admin/reload-policies`.
   An invalid file is rejected and the current policy stays active.
 
-Streamed (SSE) responses from servers that are not `trusted` pass through a sliding-window
-inspector (1800-character windows overlapping by 400): each window is forwarded as soon as it
-scores below `ml_guardrail.default_threshold`, and a window at or above it ends the stream with
-a `BLOCKED_BY_GUARDRAIL` error event followed by an `isError: true` reply. The model that does
-the scoring is not shipped yet, so until it is, streams are relayed without inspection and the
-proxy enforces request policies only. Non-streamed (JSON) responses are not inspected yet.
+Responses from servers that are not `trusted` are inspected in 1800-character windows that
+overlap by 400. A streamed (SSE) response is forwarded window by window, as soon as each window
+scores below `ml_guardrail.default_threshold`; a window at or above it ends the stream with a
+`BLOCKED_BY_GUARDRAIL` error event followed by an `isError: true` reply. A JSON response is
+scanned whole and replaced by the same `isError: true` reply. The model that does the scoring
+is not shipped yet, so until it is, responses are relayed without inspection and the proxy
+enforces request policies only.
 
 ## Development
 

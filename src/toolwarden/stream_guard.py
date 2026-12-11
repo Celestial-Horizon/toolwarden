@@ -223,3 +223,28 @@ class SseGuard:
         self._pending.clear()
         self._pending_len = 0
         raise GuardrailBlocked(score=score, rule_id=rule_id)
+
+
+async def scan_text(
+    scorer: ResponseScorer,
+    text: str,
+    *,
+    threshold: float,
+    window_chars: int = 1800,
+    overlap_chars: int = 400,
+    fail_open: bool = False,
+) -> float:
+    """Score a complete (non-streamed) text with the same windows; returns the highest score.
+
+    Raises :class:`GuardrailBlocked` exactly as :class:`SseGuard` does.
+    """
+    guard = SseGuard(
+        scorer,
+        threshold=threshold,
+        window_chars=window_chars,
+        overlap_chars=overlap_chars,
+        fail_open=fail_open,
+    )
+    guard._add(text)
+    await guard._clear(final=True)
+    return guard.max_score

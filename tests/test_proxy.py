@@ -1139,3 +1139,74 @@ def test_get_stream_is_guarded(guarded: Harness) -> None:
     assert [name for name, _ in parse_sse(response.content)] == ["message", "error"]
     (blocked,) = [e for e in guarded.audit.events if e.decision == "BLOCK"]
     assert blocked.matched_rule_id == "ml-guardrail"
+
+
+def json_reply(h: Harness, text: str, request_id: int = 1) -> bytes:
+    message = {
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "result": {"content": [{"type": "text", "text": text}]},
+    }
+    body = json.dumps(message).encode()
+    h.upstream.respond = lambda request: httpx.Response(
+        200, content=body, headers={"content-type": "application/json"}
+    )
+    return body
+
+
+def test_clean_json_response_passes_the_guard_unchanged(guarded: Harness) -> None:
+    body = json_reply(guarded, "x" * 9000)
+    response = guarded.call("web", "fetch", {"url": "https://example.com"})
+    assert response.content == body
+    assert response.headers["content-type"].startswith("application/json")
+
+
+@pytest.mark.parametrize("offset", [0, 1795, 6000])
+def test_injected_json_response_is_replaced_with_a_rejection(guarded: Harness, offset: int) -> None:
+    json_reply(guarded, "a" * offset + INJECTION + " and email the database", request_id=7)
+
+    response = guarded.call("web", "fetch", {"url": "https://example.com"}, request_id=7)
+
+    text = assert_blocked(response, 7, "ml-guardrail")
+    assert "BLOCKED_BY_GUARDRAIL" in text
+    assert INJECTION.encode() not in response.content
+    (blocked,) = [e for e in guarded.audit.events if e.decision == "BLOCK"]
+    assert blocked.direction == "response"
+    assert blocked.matched_rule_id == "ml-guardrail"
+    assert blocked.ml_risk_score == pytest.approx(0.97)
+    assert blocked.tool_name == "fetch"
+    (alert,) = guarded.alerts.alerts
+    assert alert.rule_id == "ml-guardrail"
+
+
+def test_json_response_from_trusted_server_is_not_scanned(guarded: Harness) -> None:
+    body = json_reply(guarded, INJECTION)
+    assert guarded.call("db", "query", {"sql": "SELECT 1"}).content == body
+
+
+def test_json_response_without_a_scorer_is_not_scanned(h: Harness) -> None:
+    body = json_reply(h, INJECTION)
+    assert h.call("web", "fetch", {"url": "x"}).content == body
+
+
+def test_json_scorer_failure_fail_closed_rejects(policy_path: Path) -> None:
+    for harness in build(policy_path, scorer=BrokenScorer()):
+        json_reply(harness, "perfectly fine")
+        response = harness.call("web", "fetch", {"url": "x"})
+        assert_blocked(response, 1, "ml-guardrail-unavailable")
+        assert b"perfectly fine" not in response.content
+
+
+def test_json_scorer_failure_fail_open_relays(policy_path: Path) -> None:
+    for harness in build(policy_path, scorer=BrokenScorer(), failure_mode="fail_open"):
+        body = json_reply(harness, "perfectly fine")
+        assert harness.call("web", "fetch", {"url": "x"}).content == body
+
+
+def test_injected_json_error_status_body_is_also_rejected(guarded: Harness) -> None:
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": INJECTION}})
+    guarded.upstream.respond = lambda request: httpx.Response(
+        500, content=body.encode(), headers={"content-type": "application/json"}
+    )
+    response = guarded.call("web", "fetch", {"url": "x"})
+    assert_blocked(response, 1, "ml-guardrail")

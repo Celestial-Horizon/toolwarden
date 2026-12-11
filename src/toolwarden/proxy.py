@@ -50,6 +50,7 @@ from toolwarden.stream_guard import (
     ResponseScorer,
     SseGuard,
     blocked_event,
+    scan_text,
 )
 
 logger = logging.getLogger(__name__)
@@ -523,6 +524,20 @@ class McpProxy:
             await upstream.aclose()
 
         self._remember_client(upstream, verdicts)
+        options = self._guard_options(server)
+        if options is not None and body:
+            try:
+                await scan_text(self._scorer, body.decode("utf-8", "replace"), **options)
+            except GuardrailBlocked as blocked:
+                reason = self._record_guardrail_block(call, verdicts, blocked)
+                return self._local_reply(
+                    call,
+                    messages,
+                    is_batch,
+                    rule_id=blocked.rule_id,
+                    reason=reason,
+                    code=SERVER_ERROR,
+                )
         self._audit_responses(call, verdicts, _parse_json_body(body))
         return Response(
             content=body,
@@ -530,24 +545,30 @@ class McpProxy:
             headers=self._response_headers(upstream, call, decoded=True),
         )
 
-    def _guard_for(self, server: ServerConfig, upstream: httpx.Response) -> SseGuard | None:
-        """A guard for this upstream stream, or ``None`` when it is not to be inspected."""
+    def _guard_options(self, server: ServerConfig) -> dict[str, Any] | None:
+        """Inspection settings for responses from ``server``; ``None`` means do not inspect."""
         config = self._policy.document.ml_guardrail
         if (
             isinstance(self._scorer, NullScorer)
             or not config.enabled
             or not config.scan_untrusted_responses
             or server.trust_level == "trusted"
-            or not upstream.headers.get("content-type", "").lower().startswith("text/event-stream")
         ):
             return None
-        return SseGuard(
-            self._scorer,
-            threshold=config.default_threshold,
-            window_chars=config.chunk_size_chars,
-            overlap_chars=min(_STREAM_OVERLAP_CHARS, config.chunk_size_chars - 1),
-            fail_open=self._settings.failure_mode is FailureMode.FAIL_OPEN,
-        )
+        return {
+            "threshold": config.default_threshold,
+            "window_chars": config.chunk_size_chars,
+            "overlap_chars": min(_STREAM_OVERLAP_CHARS, config.chunk_size_chars - 1),
+            "fail_open": self._settings.failure_mode is FailureMode.FAIL_OPEN,
+        }
+
+    def _guard_for(self, server: ServerConfig, upstream: httpx.Response) -> SseGuard | None:
+        """A guard for this upstream SSE stream, or ``None`` when it is not to be inspected."""
+        options = self._guard_options(server)
+        content_type = upstream.headers.get("content-type", "").lower()
+        if options is None or not content_type.startswith("text/event-stream"):
+            return None
+        return SseGuard(self._scorer, **options)
 
     async def _relay(
         self,
@@ -611,34 +632,42 @@ class McpProxy:
         self, call: _Call, verdicts: list[_Verdict], blocked: GuardrailBlocked, last: bytes
     ) -> bytes:
         """Audit a stream the guardrail cut, and build what the client receives instead."""
-        if blocked.rule_id == RULE_GUARDRAIL:
-            detail = "the response contained a suspected prompt injection and was cut off"
-        else:
-            detail = "the response could not be inspected and FAILURE_MODE is fail_closed"
-        reason = f"{BLOCK_CODE}: {detail}"
+        reason = self._record_guardrail_block(call, verdicts, blocked)
         out = blocked_event(
             {
                 "error": BLOCK_CODE,
                 "rule_id": blocked.rule_id,
                 "trace_id": str(call.trace_id),
-                "message": detail,
+                "message": reason.removeprefix(f"{BLOCK_CODE}: "),
             },
             after=last,
         )
         # Answer every request of this POST in-protocol, so the agent's loop carries on.
-        pending = [v for v in verdicts if is_request(v.message)]
-        for verdict in pending:
+        for verdict in verdicts:
+            if not is_request(verdict.message):
+                continue
             reply = self._rejection(
                 dataclasses.replace(verdict, blocked=True, rule_id=blocked.rule_id, reason=reason)
             )
             data = json.dumps(reply, ensure_ascii=False, separators=(",", ":"))
             out += f"event: message\ndata: {data}\n\n".encode()
+        return out
 
+    def _record_guardrail_block(
+        self, call: _Call, verdicts: list[_Verdict], blocked: GuardrailBlocked
+    ) -> str:
+        """Log, audit and alert on a response the guardrail refused; returns the reason."""
+        if blocked.rule_id == RULE_GUARDRAIL:
+            detail = "the response contained a suspected prompt injection and was withheld"
+        else:
+            detail = "the response could not be inspected and FAILURE_MODE is fail_closed"
+        reason = f"{BLOCK_CODE}: {detail}"
+        pending = [v for v in verdicts if is_request(v.message)]
         subject = next((v for v in pending if v.inspected), pending[0] if pending else None)
         method = subject.message.get("method") if subject is not None else None
         tool = subject.tool if subject is not None else None
         logger.warning(
-            "Guardrail cut a stream from %s (rule %s, score %s, trace %s)",
+            "Guardrail withheld a response from %s (rule %s, score %s, trace %s)",
             call.server_name,
             blocked.rule_id,
             blocked.score,
@@ -673,9 +702,9 @@ class McpProxy:
         )
         try:
             self._alerts.notify(alert)
-        except Exception:  # a broken alert sink must never break the stream
+        except Exception:  # a broken alert sink must never break the response
             logger.exception("Alert sink failed for rule %r", alert.rule_id)
-        return out
+        return reason
 
     def _audit_stream(self, call: _Call, verdicts: list[_Verdict], body: bytes | None) -> None:
         self._audit_responses(call, verdicts, _parse_sse_body(body) if body is not None else None)
