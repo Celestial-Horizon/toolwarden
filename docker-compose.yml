@@ -1,0 +1,60 @@
+version: "3.9"
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: toolwarden-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-toolwarden}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-toolwarden_secret_pass}
+      POSTGRES_DB: ${POSTGRES_DB:-toolwarden}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-toolwarden} -d ${POSTGRES_DB:-toolwarden}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  mcp-proxy:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: toolwarden-proxy
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    environment:
+      # Database connection
+      DATABASE_URL: postgresql://${POSTGRES_USER:-toolwarden}:${POSTGRES_PASSWORD:-toolwarden_secret_pass}@postgres:5432/${POSTGRES_DB:-toolwarden}
+      # Policy and model paths
+      POLICIES_PATH: /app/policies.yaml
+      MODEL_DIR: /app/models/modernbert_guard_int8
+      # ONNX inference tuning
+      ONNX_INTRA_THREADS: "4"
+      ONNX_MAX_WORKERS: "2"
+      INJECTION_THRESHOLD: "0.85"
+      # Failure policy on ML/DB error: fail_closed (prod) | fail_open (dev)
+      FAILURE_MODE: ${FAILURE_MODE:-fail_closed}
+      # Optional Slack webhook for security alerts
+      SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL:-}
+      # Admin API key for /ui and /admin/*
+      ADMIN_API_KEY: ${ADMIN_API_KEY:-change_me_in_production}
+    volumes:
+      - ./policies.yaml:/app/policies.yaml:ro
+      - ./models:/app/models:ro
+    deploy:
+      resources:
+        limits:
+          cpus: "4.0"
+          memory: 2G
+
+volumes:
+  pgdata:

@@ -1,0 +1,103 @@
+version: "1.0"
+
+# Default action when no rules match:
+# allow = blacklist mode (allow everything not explicitly blocked)
+# deny  = whitelist mode (strict zero-trust mode for production)
+default_action: allow
+
+ml_guardrail:
+  enabled: true
+  default_threshold: 0.85
+  scan_untrusted_responses: true
+  max_chunks_per_request: 3
+  chunk_size_chars: 1800
+
+# Registry of upstream MCP servers managed by the proxy
+# MCP clients connect to: http://proxy:8080/mcp/{server_name}
+servers:
+  - name: "postgres-prod"
+    upstream_url: "http://mcp-postgres:8000/mcp"
+    trust_level: "trusted" # Internal DB outputs skip ML injection scanning
+
+  - name: "customer-api"
+    upstream_url: "http://mcp-customer-api:8000/mcp"
+    trust_level: "semi-trusted" # Scan responses containing user-generated content
+
+  - name: "github-mcp"
+    upstream_url: "http://mcp-github:8000/mcp"
+    trust_level: "untrusted" # External issues and PRs are primary Indirect Prompt Injection vectors
+
+  - name: "gmail-mcp"
+    upstream_url: "http://mcp-gmail:8000/mcp"
+    trust_level: "untrusted"
+
+# Deterministic L1 rules evaluating incoming tools/call and resources/read requests
+rules:
+  - id: "block-destructive-sql"
+    description: "Block DDL/DML statements that mutate or drop database records"
+    match:
+      server: "postgres-prod"
+      tool: "query"
+      arguments:
+        sql:
+          regex: "(?i)\\b(DROP|DELETE|TRUNCATE|ALTER|GRANT|REVOKE|UPDATE|INSERT)\\b"
+    action: "block"
+    severity: "critical"
+    notify_slack: true
+
+  - id: "block-sensitive-file-reads"
+    description: "Block reading .env files, SSH keys, and system credentials"
+    match:
+      tool: "read_file"
+      arguments:
+        path:
+          regex: "(?i)(\\.env|id_rsa|id_ed25519|\\.pem|\\.key|credentials|secrets|/etc/passwd|/etc/shadow)"
+    action: "block"
+    severity: "critical"
+    notify_slack: true
+
+  - id: "block-path-traversal"
+    description: "Prevent directory traversal attempts (../)"
+    match:
+      arguments:
+        path:
+          regex: "(\\.\\./|\\.\\.\\\\)"
+    action: "block"
+    severity: "high"
+    notify_slack: true
+
+  - id: "block-ssrf-internal-ips"
+    description: "Prevent web fetch tools from accessing internal IPs and cloud metadata endpoints"
+    match:
+      tool: "fetch_url"
+      arguments:
+        url:
+          regex: "(?i)(127\\.0\\.0\\.1|localhost|169\\.254\\.169\\.254|10\\.\\d+\\.\\d+\\.\\d+|192\\.168\\.\\d+\\.\\d+)"
+    action: "block"
+    severity: "critical"
+    notify_slack: true
+
+  - id: "limit-stripe-refund-amount"
+    description: "Require manual Human-in-the-Loop approval for refunds exceeding $50"
+    match:
+      server: "stripe-mcp"
+      tool: "create_refund"
+      arguments:
+        amount:
+          gt: 5000
+    action: "require_approval"
+    timeout_sec: 300
+    severity: "high"
+    notify_slack: true
+
+  - id: "block-external-email-exfiltration"
+    description: "Block sending emails to external domains (prevents IPI data exfiltration)"
+    match:
+      server: "gmail-mcp"
+      tool: "send_email"
+      arguments:
+        to:
+          not_regex: "(?i)@yourcompany\\.com$"
+    action: "block"
+    severity: "high"
+    notify_slack: true
