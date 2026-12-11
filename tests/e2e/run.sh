@@ -11,9 +11,9 @@ cd "$(dirname "$0")/../.."
 PYTHON="${PYTHON:-python3}"
 COMPOSE=(docker compose -f docker-compose.yml -f docker-compose.e2e.yml)
 
-# The base compose file limits the proxy to 4 CPUs; a smaller Docker VM rejects that.
+# The base compose file limits the proxy to 2 CPUs; a smaller Docker VM rejects that.
 ncpu="$(docker info --format '{{.NCPU}}')"
-export E2E_PROXY_CPUS="${E2E_PROXY_CPUS:-$(( ncpu < 4 ? ncpu : 4 )).0}"
+export E2E_PROXY_CPUS="${E2E_PROXY_CPUS:-$(( ncpu < 2 ? ncpu : 2 )).0}"
 
 "${COMPOSE[@]}" up --build -d --wait
 
