@@ -19,6 +19,7 @@ from typing import Any
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 from toolwarden import __version__
 from toolwarden.alerts import AlertSink, NullAlerter, SlackAlerter
@@ -29,6 +30,9 @@ from toolwarden.policy_engine import PolicyEngine, PolicyError
 from toolwarden.proxy import McpProxy
 from toolwarden.proxy import router as mcp_router
 from toolwarden.stream_guard import ResponseScorer
+from toolwarden.ui.routes import STATIC_DIR
+from toolwarden.ui.routes import router as ui_router
+from toolwarden.ui.store import AuditStore, PostgresAuditStore
 
 logger = logging.getLogger(__name__)
 
@@ -85,11 +89,12 @@ def create_app(
     audit: AuditBackend | None = None,
     alerts: AlertSink | None = None,
     scorer: ResponseScorer | None = None,
+    ui_store: AuditStore | None = None,
 ) -> FastAPI:
     """Create the ToolWarden application.
 
-    ``settings`` defaults to the environment. ``upstream_transport`` and ``audit`` exist so
-    tests can substitute the upstream network and the database.
+    ``settings`` defaults to the environment. ``upstream_transport``, ``audit`` and
+    ``ui_store`` exist so tests can substitute the upstream network and the database.
     """
 
     @contextlib.asynccontextmanager
@@ -143,6 +148,12 @@ def create_app(
         app.state.scorer = scorer
         app.state.proxy = proxy
         app.state.audit = audit_backend
+        # The admin UI reads the audit log through its own small pool (created on first use),
+        # so a dashboard query never competes with audit writes or the proxy path.
+        store: AuditStore | None = ui_store
+        if store is None and cfg.database_url is not None:
+            store = PostgresAuditStore(cfg.database_url.get_secret_value())
+        app.state.ui_store = store
 
         def on_sighup() -> None:
             try:
@@ -169,6 +180,9 @@ def create_app(
             if sighup_installed:
                 loop.remove_signal_handler(signal.SIGHUP)
             await alert_sink.aclose()
+            if store is not None:
+                with contextlib.suppress(Exception):
+                    await store.close()
             await audit_backend.stop()
             await client.aclose()
 
@@ -181,6 +195,8 @@ def create_app(
         openapi_url=None,
     )
     app.include_router(mcp_router)
+    app.include_router(ui_router)
+    app.mount("/ui/static", StaticFiles(directory=STATIC_DIR), name="ui-static")
 
     @app.get("/healthz")
     async def healthz(request: Request) -> dict[str, Any]:

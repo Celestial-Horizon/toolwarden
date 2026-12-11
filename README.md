@@ -56,6 +56,29 @@ has reached the client. The model that does the scoring
 is not shipped yet, so until it is, responses are relayed without inspection and the proxy
 enforces request policies only.
 
+## Admin UI
+
+Open `http://localhost:8080/ui` and sign in with the value of `ADMIN_API_KEY`. Without that
+variable the UI is off and every `/ui` page answers 503.
+
+- **Overview**: calls, blocked calls, and the median and 99th percentile proxy overhead for the
+  last 24 hours, with a chart of calls per hour.
+- **Audit log**: the newest calls, refreshed every 3 seconds, filtered by server and decision.
+  Select a call to read its details and the sanitized payload that was recorded.
+- **Policy**: the active rules and servers and the policy file, with a button that reloads the
+  file. An invalid file is rejected and the current policy stays active.
+
+Signing in sets a cookie that lasts 12 hours and is signed with the admin key, so changing the
+key signs everyone out. The cookie is only marked `Secure` when the UI is reached over HTTPS:
+serve it behind TLS outside local development. Wrong keys are logged but not rate
+limited, and signing out does not revoke a cookie that was copied elsewhere: use a long random
+key, never the placeholder from `docker-compose.yml`, and put rate limiting in front of the
+proxy if `/ui` is reachable from an untrusted network. The overview and the audit log need
+`DATABASE_URL`; the UI reads the audit table through its own small connection pool.
+
+The stylesheet is prebuilt. After changing a template or `src/toolwarden/ui/styles.css`, run
+`scripts/build-ui-css.sh` (needs Node.js 20+) and commit the result.
+
 ## Development
 
 ```bash

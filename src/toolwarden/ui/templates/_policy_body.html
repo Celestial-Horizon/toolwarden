@@ -1,0 +1,53 @@
+<div id="policy-body">
+  <div class="flex flex-wrap items-center gap-x-4 gap-y-2 mb-5">
+    <form method="post" action="/ui/policy/reload" hx-post="/ui/policy/reload" hx-target="#policy-body" hx-swap="outerHTML">
+      <button type="submit" class="btn-primary">Reload policy</button>
+    </form>
+    <p class="text-sm text-muted">Reads <code class="code">{{ policy_path }}</code> again. An invalid file is rejected and the current policy stays active.</p>
+  </div>
+  {% if result %}
+  <div class="notice {% if result.ok %}notice-good{% else %}notice-bad{% endif %} mb-5" role="{% if result.ok %}status{% else %}alert{% endif %}">
+    {% if result.ok %}<p class="font-medium">{{ result.detail }}</p>
+    {% else %}<p class="font-medium">Policy not reloaded. The previous policy is still active.</p><pre class="payload mt-2">{{ result.detail }}</pre>{% endif %}
+  </div>
+  {% endif %}
+  <p class="text-sm">Calls that match no rule are <strong>{{ "allowed" if document.default_action == "allow" else "blocked" }}</strong>. {% if not document.ml_guardrail.enabled %}Response inspection is off in this policy.{% elif inspecting %}Response inspection is on at a threshold of {{ document.ml_guardrail.default_threshold }}.{% else %}This policy asks for response inspection at a threshold of {{ document.ml_guardrail.default_threshold }}, but no scoring model is loaded, so responses are relayed without inspection.{% endif %}</p>
+
+  <h2 class="section-title mt-7 mb-2">Rules, in the order they are checked</h2>
+  <div class="overflow-x-auto bg-surface border border-rule">
+    <table class="log">
+      <thead><tr><th scope="col">Rule</th><th scope="col">Action</th><th scope="col">Severity</th><th scope="col">Applies to</th><th scope="col">Slack alert</th></tr></thead>
+      <tbody>
+        {% for rule, applies in rules %}
+        <tr class="dec-{{ 'BLOCK' if rule.action == 'block' else ('REQUIRE_APPROVAL' if rule.action == 'require_approval' else 'ALLOW') }}">
+          <td><span class="mono">{{ rule.id }}</span>{% if rule.description %}<br><span class="text-muted">{{ rule.description }}</span>{% endif %}</td>
+          <td class="decision">{{ rule.action | replace("_", " ") | capitalize }}</td>
+          <td>{{ rule.severity }}</td>
+          <td>{{ applies }}</td>
+          <td>{{ "Yes" if rule.notify_slack else "No" }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="5" class="empty">This policy has no rules. Every call gets the default action.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  <h2 class="section-title mt-7 mb-2">Servers</h2>
+  <div class="overflow-x-auto bg-surface border border-rule">
+    <table class="log">
+      <thead><tr><th scope="col">Name</th><th scope="col">Upstream URL</th><th scope="col">Trust level</th></tr></thead>
+      <tbody>
+        {% for server in document.servers %}
+        <tr><td class="mono">{{ server.name }}</td><td class="mono">{{ server.upstream_url | redact_urls }}</td><td>{{ server.trust_level }}</td></tr>
+        {% else %}
+        <tr><td colspan="3" class="empty">No servers are defined, so the proxy forwards nothing.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  <h2 class="section-title mt-7 mb-2">Policy file</h2>
+  <p class="text-sm text-muted mb-2">User names, passwords and query strings in URLs are hidden here.</p>
+  <pre class="payload" tabindex="0">{{ policy_text }}</pre>
+</div>

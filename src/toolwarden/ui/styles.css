@@ -1,0 +1,105 @@
+/* Tailwind input for the admin UI. Build with scripts/build-ui-css.sh; the output
+   (static/app.css) is committed, so nothing is built at runtime. */
+@import "tailwindcss" source(none);
+/* scripts/build-ui-css.sh adds the @source line for ./templates. */
+
+@theme {
+  --color-ink: #1b2433;
+  --color-paper: #f3f5f8;
+  --color-surface: #ffffff;
+  --color-rule: #d5dbe5;
+  --color-muted: #55617a;
+  --color-allow: #0f766e;
+  --color-block: #b42318;
+  --color-approval: #b25e09;
+  --color-focus: #3538cd;
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+}
+
+@layer base {
+  html { font-size: 15px; }
+  :focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
+}
+
+@layer components {
+  .page-title { font-size: 1.6rem; font-weight: 600; letter-spacing: -0.015em; margin-bottom: 1.25rem; }
+  .section-title { font-size: 1.05rem; font-weight: 600; }
+  .link { color: var(--color-focus); text-decoration: underline; text-underline-offset: 2px; }
+  .link:hover { text-decoration-thickness: 2px; }
+  .code, .mono { font-family: var(--font-mono); font-size: 0.9em; }
+  .code { background: #e6eaf1; padding: 0.05em 0.3em; border-radius: 3px; }
+
+  .rail-link { display: block; padding: 0.4rem 0.5rem; border-radius: 4px; color: rgb(243 245 248 / 0.8); cursor: pointer; }
+  .rail-link:hover { color: #fff; background: rgb(255 255 255 / 0.08); }
+  .rail-link[aria-current="page"] { color: #fff; background: rgb(255 255 255 / 0.14); font-weight: 600; }
+  .rail :focus-visible { outline-color: #fff; }
+
+  .field { background: var(--color-surface); border: 1px solid #9aa5b8; border-radius: 4px; padding: 0.4rem 0.6rem; min-height: 2.4rem; }
+  .btn, .btn-primary { border-radius: 4px; padding: 0.4rem 0.9rem; min-height: 2.4rem; font-weight: 500; cursor: pointer; border: 1px solid var(--color-ink); }
+  .btn { background: var(--color-surface); }
+  .btn:hover { background: #e6eaf1; }
+  .btn-primary { background: var(--color-ink); color: #fff; }
+  .btn-primary:hover { background: #2b3a52; }
+
+  .notice { background: var(--color-surface); border: 1px solid var(--color-rule); border-left: 4px solid var(--color-muted); padding: 0.8rem 1rem; max-width: 46rem; }
+  .notice-bad { border-left-color: var(--color-block); }
+  .notice-good { border-left-color: var(--color-allow); }
+
+  /* The 24-hour figures: one ruled row, not cards. */
+  .figures { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); border-top: 2px solid var(--color-ink); border-bottom: 1px solid var(--color-rule); }
+  .figures > div { padding: 0.9rem 1rem 1rem 0; }
+  .figures dt { font-size: 0.9rem; color: var(--color-muted); }
+  .figures dd { font-size: 2.1rem; font-weight: 600; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; line-height: 1.15; margin-top: 0.15rem; }
+  @media (min-width: 64rem) {
+    .figures { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .figures > div + div { padding-left: 1.25rem; border-left: 1px solid var(--color-rule); }
+  }
+
+  .timeline { width: 100%; max-width: 60rem; height: auto; display: block; }
+  .timeline .axis { stroke: var(--color-ink); stroke-width: 1; }
+  .timeline .bar-slot { fill: transparent; }
+  .timeline g:hover .bar-slot { fill: rgb(27 36 51 / 0.06); }
+  .bar-allowed { fill: var(--color-allow); }
+  .bar-blocked { fill: var(--color-block); }
+  .timeline .tick { font-size: 11px; fill: var(--color-muted); font-variant-numeric: tabular-nums; }
+  .key { display: inline-block; width: 0.7rem; height: 0.7rem; margin-right: 0.3rem; vertical-align: -1px; }
+  .key-allowed { background: var(--color-allow); }
+  .key-blocked { background: var(--color-block); }
+
+  .log { width: 100%; border-collapse: collapse; font-size: 0.93rem; }
+  .log th { text-align: left; font-weight: 600; padding: 0.5rem 0.75rem; border-bottom: 2px solid var(--color-ink); white-space: nowrap; }
+  .log td { padding: 0.4rem 0.75rem; border-bottom: 1px solid var(--color-rule); vertical-align: top; }
+  .log tbody tr:last-child td { border-bottom: 0; }
+  /* Audit rows stay on one line; a narrow screen scrolls the table sideways instead. */
+  #rows td { white-space: nowrap; }
+  #rows td[colspan] { white-space: normal; }
+  .log tbody tr:hover td { background: #f7f9fc; }
+  .log .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .log .empty { padding: 1.5rem 0.75rem; color: var(--color-muted); }
+  .log td:first-child { border-left: 4px solid transparent; }
+  .row-link { color: inherit; text-decoration: underline; text-decoration-color: #9aa5b8; text-underline-offset: 2px; font-variant-numeric: tabular-nums; }
+  .row-link:hover { text-decoration-color: var(--color-ink); }
+
+  /* A decision is a word plus a coloured edge, never colour alone. */
+  .decision { font-weight: 600; white-space: nowrap; }
+  .dec-ALLOW .decision { color: var(--color-allow); }
+  .dec-BLOCK .decision { color: var(--color-block); }
+  .dec-REQUIRE_APPROVAL .decision, .dec-ALERT .decision { color: var(--color-approval); }
+  .log tr.dec-ALLOW td:first-child { border-left-color: var(--color-allow); }
+  .log tr.dec-BLOCK td:first-child { border-left-color: var(--color-block); }
+  .log tr.dec-REQUIRE_APPROVAL td:first-child, .log tr.dec-ALERT td:first-child { border-left-color: var(--color-approval); }
+  .detail { border-left-width: 4px; }
+  .detail.dec-ALLOW { border-left-color: var(--color-allow); }
+  .detail.dec-BLOCK { border-left-color: var(--color-block); }
+  .detail.dec-REQUIRE_APPROVAL, .detail.dec-ALERT { border-left-color: var(--color-approval); }
+
+  .facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); column-gap: 1rem; row-gap: 0.25rem; font-size: 0.93rem; }
+  .facts dt { color: var(--color-muted); }
+  .facts dd { overflow-wrap: anywhere; }
+  .payload { font-family: var(--font-mono); font-size: 0.85rem; line-height: 1.5; background: #eef1f6; border: 1px solid var(--color-rule); padding: 0.75rem; overflow: auto; max-height: 28rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; animation: none !important; }
+}

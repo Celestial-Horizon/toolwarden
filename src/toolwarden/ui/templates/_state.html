@@ -1,0 +1,11 @@
+{% if state == "off" %}
+<div class="notice" role="status">
+  <p class="font-medium">Audit logging is off</p>
+  <p class="text-muted mt-1">Set <code class="code">DATABASE_URL</code> on the proxy to record calls. Until then there is nothing to show here.</p>
+</div>
+{% elif state == "down" %}
+<div class="notice notice-bad" role="alert">
+  <p class="font-medium">The audit database is not reachable</p>
+  <p class="text-muted mt-1">This page retries by itself. Check that PostgreSQL is running and that the proxy can connect to it.</p>
+</div>
+{% endif %}

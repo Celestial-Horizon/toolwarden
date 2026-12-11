@@ -1,0 +1,36 @@
+{% include "_state.html" %}
+{% if state == "ok" %}
+{% if overview.calls == 0 and overview.blocked == 0 %}
+<div class="notice" role="status">
+  <p class="font-medium">No calls in the last 24 hours</p>
+  <p class="text-muted mt-1">Point an MCP client at <code class="code">/mcp/&lt;server name&gt;</code> on this proxy and its calls will appear here.</p>
+</div>
+{% else %}
+<dl class="figures">
+  <div><dt>Calls</dt><dd>{{ "{:,}".format(overview.calls) }}</dd></div>
+  <div><dt>Blocked</dt><dd class="text-block">{{ "{:,}".format(overview.blocked) }}</dd></div>
+  <div><dt>Proxy overhead, median</dt><dd>{{ overview.p50_ms | ms }}</dd></div>
+  <div><dt>Proxy overhead, 99th percentile</dt><dd>{{ overview.p99_ms | ms }}</dd></div>
+</dl>
+<p class="text-sm text-muted mt-2 max-w-3xl">Proxy overhead is the time from receiving a call to the policy decision, recorded in whole milliseconds. Blocked counts calls stopped by a rule and responses withheld by inspection.</p>
+<section class="mt-8 max-w-[60rem]" aria-labelledby="timeline-title">
+  <div class="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-1">
+    <h2 id="timeline-title" class="section-title">Calls per hour</h2>
+    <p class="text-sm text-muted"><span class="key key-allowed"></span>Allowed <span class="key key-blocked ml-3"></span>Blocked <span class="ml-3">Times are UTC</span></p>
+  </div>
+  <svg class="timeline mt-3" viewBox="-18 0 {{ chart.width + 36 }} {{ chart.height }}" role="img" aria-label="Allowed and blocked calls for each of the last 24 hours">
+    <line class="axis" x1="-18" y1="{{ chart.base }}" x2="{{ chart.width + 18 }}" y2="{{ chart.base }}"></line>
+    {% for bar in chart.bars %}
+    <g>
+      <title>{{ bar.title }}</title>
+      <rect class="bar-slot" x="{{ bar.x }}" y="0" width="{{ bar.width }}" height="{{ chart.base }}"></rect>
+      {% if bar.allowed_h %}<rect class="bar-allowed" x="{{ bar.x }}" y="{{ bar.allowed_y }}" width="{{ bar.width }}" height="{{ bar.allowed_h }}"></rect>{% endif %}
+      {% if bar.blocked_h %}<rect class="bar-blocked" x="{{ bar.x }}" y="{{ bar.blocked_y }}" width="{{ bar.width }}" height="{{ bar.blocked_h }}"></rect>{% endif %}
+      {% if bar.show_label %}<text class="tick" x="{{ bar.label_x }}" y="{{ chart.height - 6 }}" text-anchor="middle">{{ bar.label }}</text>{% endif %}
+    </g>
+    {% endfor %}
+  </svg>
+  <p class="text-sm text-muted mt-2">Busiest hour: {{ "{:,}".format(chart.peak) }} calls. <a class="link" href="/ui/audit?decision=BLOCK">See blocked calls</a></p>
+</section>
+{% endif %}
+{% endif %}
