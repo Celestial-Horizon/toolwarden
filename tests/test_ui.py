@@ -470,3 +470,9 @@ def test_policy_page_hides_credentials_in_upstream_urls(signed_in: Ui) -> None:
     html = signed_in.client.get("/ui/policy").text
     assert "web.test/mcp" in html
     assert "s3cretpw" not in html and "abc123" not in html and "svc-user" not in html
+
+
+def test_policy_page_does_not_claim_inspection_without_a_scoring_model(signed_in: Ui) -> None:
+    html = signed_in.client.get("/ui/policy").text
+    assert "no scoring model is loaded" in html
+    assert "Response inspection is on" not in html

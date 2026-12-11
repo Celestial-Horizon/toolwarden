@@ -16,7 +16,7 @@
     <dt>Agent</dt><dd>{{ row.agent_id }}</dd>
     <dt>Session</dt><dd class="mono">{{ row.session_id }}</dd>
     <dt>Trace ID</dt><dd class="mono">{{ row.trace_id }}</dd>
-    <dt>Proxy time</dt><dd>{{ row.latency_total_ms }} ms</dd>
+    <dt>{{ "Time to decision" if row.direction == "request" else "Time to response" }}</dt><dd>{{ row.latency_total_ms | ms }}</dd>
   </dl>
   <div class="px-4 pb-4">
     <h3 class="text-sm font-medium">Recorded payload</h3>

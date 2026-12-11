@@ -21,6 +21,7 @@ from fastapi.templating import Jinja2Templates
 from toolwarden import __version__
 from toolwarden.config import Settings
 from toolwarden.policy_engine import PolicyEngine, PolicyError, PolicyRule
+from toolwarden.stream_guard import NullScorer
 from toolwarden.ui.auth import (
     SESSION_COOKIE,
     SESSION_TTL_SEC,
@@ -399,6 +400,7 @@ def _policy_context(request: Request, result: dict[str, Any] | None = None) -> d
         "rules": [(rule, _match_summary(rule)) for rule in document.rules],
         "policy_path": str(path),
         "policy_text": text,
+        "inspecting": not isinstance(getattr(request.app.state, "scorer", None), NullScorer | None),
         "result": result,
     }
 

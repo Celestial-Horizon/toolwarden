@@ -71,6 +71,9 @@
   .log th { text-align: left; font-weight: 600; padding: 0.5rem 0.75rem; border-bottom: 2px solid var(--color-ink); white-space: nowrap; }
   .log td { padding: 0.4rem 0.75rem; border-bottom: 1px solid var(--color-rule); vertical-align: top; }
   .log tbody tr:last-child td { border-bottom: 0; }
+  /* Audit rows stay on one line; a narrow screen scrolls the table sideways instead. */
+  #rows td { white-space: nowrap; }
+  #rows td[colspan] { white-space: normal; }
   .log tbody tr:hover td { background: #f7f9fc; }
   .log .num { text-align: right; font-variant-numeric: tabular-nums; }
   .log .empty { padding: 1.5rem 0.75rem; color: var(--color-muted); }
@@ -79,7 +82,7 @@
   .row-link:hover { text-decoration-color: var(--color-ink); }
 
   /* A decision is a word plus a coloured edge, never colour alone. */
-  .decision { font-weight: 600; white-space: nowrap; text-transform: capitalize; }
+  .decision { font-weight: 600; white-space: nowrap; }
   .dec-ALLOW .decision { color: var(--color-allow); }
   .dec-BLOCK .decision { color: var(--color-block); }
   .dec-REQUIRE_APPROVAL .decision, .dec-ALERT .decision { color: var(--color-approval); }

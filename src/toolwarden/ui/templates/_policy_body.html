@@ -11,7 +11,7 @@
     {% else %}<p class="font-medium">Policy not reloaded. The previous policy is still active.</p><pre class="payload mt-2">{{ result.detail }}</pre>{% endif %}
   </div>
   {% endif %}
-  <p class="text-sm">Calls that match no rule are <strong>{{ "allowed" if document.default_action == "allow" else "blocked" }}</strong>. Response inspection is {{ "on" if document.ml_guardrail.enabled else "off" }}{% if document.ml_guardrail.enabled %} at a threshold of {{ document.ml_guardrail.default_threshold }}{% endif %}.</p>
+  <p class="text-sm">Calls that match no rule are <strong>{{ "allowed" if document.default_action == "allow" else "blocked" }}</strong>. {% if not document.ml_guardrail.enabled %}Response inspection is off in this policy.{% elif inspecting %}Response inspection is on at a threshold of {{ document.ml_guardrail.default_threshold }}.{% else %}This policy asks for response inspection at a threshold of {{ document.ml_guardrail.default_threshold }}, but no scoring model is loaded, so responses are relayed without inspection.{% endif %}</p>
 
   <h2 class="section-title mt-7 mb-2">Rules, in the order they are checked</h2>
   <div class="overflow-x-auto bg-surface border border-rule">
@@ -21,7 +21,7 @@
         {% for rule, applies in rules %}
         <tr class="dec-{{ 'BLOCK' if rule.action == 'block' else ('REQUIRE_APPROVAL' if rule.action == 'require_approval' else 'ALLOW') }}">
           <td><span class="mono">{{ rule.id }}</span>{% if rule.description %}<br><span class="text-muted">{{ rule.description }}</span>{% endif %}</td>
-          <td class="decision">{{ rule.action | replace("_", " ") }}</td>
+          <td class="decision">{{ rule.action | replace("_", " ") | capitalize }}</td>
           <td>{{ rule.severity }}</td>
           <td>{{ applies }}</td>
           <td>{{ "Yes" if rule.notify_slack else "No" }}</td>
