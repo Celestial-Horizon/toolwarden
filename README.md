@@ -26,12 +26,42 @@ http://localhost:8080/mcp/{server_name}
 where `{server_name}` is the name of an upstream MCP server defined in your ToolWarden
 configuration.
 
+## How it behaves
+
+- `tools/call` and `resources/read` are checked against `policies.yaml` (first matching rule
+  wins). Everything else (`initialize`, `ping`, `tools/list`, notifications, ...) is forwarded
+  unchanged.
+- A blocked call is answered with **HTTP 200** and a JSON-RPC result carrying `isError: true`
+  and `SECURITY_POLICY_VIOLATION: Action blocked by rule '<id>'. Reason: <reason>`, so the agent
+  can read the reason and carry on. It is never forwarded upstream.
+- Every message and decision is written to PostgreSQL (`mcp_audit_logs`) by a background
+  writer; credentials in payloads are redacted.
+- `FAILURE_MODE=fail_closed` (default) refuses tool calls while the audit database is
+  unreachable; `fail_open` lets them through.
+- Reload the policy without a restart: `kill -HUP <pid>` or
+  `curl -X POST -H "X-Admin-Api-Key: $ADMIN_API_KEY" http://localhost:8080/admin/reload-policies`.
+  An invalid file is rejected and the current policy stays active.
+
+Response inspection with the ML guardrail is not implemented yet; today the proxy enforces
+request policies only.
+
 ## Development
 
 ```bash
 python3 -m venv .venv
 ./.venv/bin/pip install -e ".[dev]"
 ./.venv/bin/pytest
+./.venv/bin/ruff check . && ./.venv/bin/mypy
+```
+
+### End-to-end check
+
+Runs the proxy, PostgreSQL and a real upstream MCP server in containers and drives them with
+the official MCP client:
+
+```bash
+./.venv/bin/pip install -e ".[e2e]"
+PYTHON=./.venv/bin/python tests/e2e/run.sh --down
 ```
 
 ## Plugins
