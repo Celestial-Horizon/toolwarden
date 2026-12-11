@@ -44,8 +44,8 @@ async def expect_blocked(client: Client, tool: str, arguments: dict[str, Any], r
     check(f"{tool} {arguments} blocked by {rule}", bool(result.is_error) and expected in text, text)
 
 
-async def mcp_checks(proxy_url: str, marker: str) -> None:
-    async with Client(f"{proxy_url}/mcp/postgres-prod") as client:
+async def mcp_checks(proxy_url: str, marker: str, mode: str) -> None:
+    async with Client(f"{proxy_url}/mcp/postgres-prod", mode=mode) as client:
         tools = {tool.name for tool in (await client.list_tools()).tools}
         check(
             "initialize + tools/list through the proxy", {"query", "read_file"} <= tools, str(tools)
@@ -95,7 +95,7 @@ async def mcp_checks(proxy_url: str, marker: str) -> None:
             received,
         )
 
-    async with Client(f"{proxy_url}/mcp/gmail-mcp") as client:
+    async with Client(f"{proxy_url}/mcp/gmail-mcp", mode=mode) as client:
         await expect_blocked(
             client,
             "send_email",
@@ -145,7 +145,7 @@ async def http_checks(proxy_url: str, admin_key: str | None) -> None:
             )
 
 
-async def audit_checks(database_url: str, marker: str) -> None:
+async def audit_checks(database_url: str, marker: str, mode: str) -> None:
     import asyncpg
 
     connection = await asyncpg.connect(database_url)
@@ -154,7 +154,7 @@ async def audit_checks(database_url: str, marker: str) -> None:
         for _ in range(50):  # the writer is asynchronous: poll briefly
             rows = await connection.fetch(
                 "SELECT direction, decision, matched_rule_id, severity, tool_name, mcp_server,"
-                " agent_id, payload_sanitized::text AS payload FROM mcp_audit_logs"
+                " agent_id, session_id, payload_sanitized::text AS payload FROM mcp_audit_logs"
                 " WHERE payload_sanitized::text LIKE $1 ORDER BY id",
                 f"%{marker}%",
             )
@@ -181,6 +181,12 @@ async def audit_checks(database_url: str, marker: str) -> None:
             bool(rows) and all(r["agent_id"] not in ("", "unknown") for r in rows),
             str({r["agent_id"] for r in rows}),
         )
+        if mode == "legacy":
+            check(
+                "audit: rows carry the MCP session id",
+                bool(rows) and all(r["session_id"] not in ("", "none") for r in rows),
+                str({r["session_id"] for r in rows}),
+            )
     finally:
         await connection.close()
 
@@ -190,14 +196,20 @@ async def main() -> int:
     parser.add_argument("--proxy-url", default="http://localhost:8080")
     parser.add_argument("--database-url", help="verify mcp_audit_logs rows when given")
     parser.add_argument("--admin-key")
+    parser.add_argument(
+        "--mode",
+        default="auto",
+        choices=["auto", "legacy"],
+        help="MCP client mode: auto (stateless discover, 2026-07-28) or legacy (initialize + session)",
+    )
     args = parser.parse_args()
 
     marker = f"e2e-{uuid.uuid4().hex[:12]}"
     proxy_url = args.proxy_url.rstrip("/")
-    await mcp_checks(proxy_url, marker)
+    await mcp_checks(proxy_url, marker, args.mode)
     await http_checks(proxy_url, args.admin_key)
     if args.database_url:
-        await audit_checks(args.database_url, marker)
+        await audit_checks(args.database_url, marker, args.mode)
     else:
         print("SKIP  audit row checks (no --database-url)")
 
