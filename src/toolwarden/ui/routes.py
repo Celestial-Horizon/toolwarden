@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -37,6 +38,10 @@ UI_DIR = Path(__file__).parent
 STATIC_DIR = UI_DIR / "static"
 PAGE_SIZE = 100
 _MAX_LOGIN_BODY = 4096
+_OVERVIEW_TTL_SEC = 5.0
+_LOGIN_MAX_FAILURES = 10
+_LOGIN_WINDOW_SEC = 60.0
+_LOGIN_TRACKED_CLIENTS = 2048
 _MAX_POLICY_TEXT = 256 * 1024
 
 SECURITY_HEADERS = {
@@ -70,8 +75,8 @@ def _milliseconds(value: float | None) -> str:
     return "under 1 ms" if value < 1 else f"{round(value, 1):g} ms"
 
 
-_URL_USERINFO = re.compile(r"(?<=://)[^/\s@\"']+@")
-_URL_QUERY = re.compile(r"(https?://[^\s\"'?#]+)\?[^\s\"'#]*")
+_URL_USERINFO = re.compile(r"(?<=://)[^/\s\"']*@")
+_URL_QUERY = re.compile(r"([A-Za-z][A-Za-z0-9+.\-]*://[^\s\"'?#]+)\?[^\s\"'#]*")
 
 
 def redact_urls(text: str) -> str:
@@ -174,13 +179,46 @@ def _guard(request: Request) -> Response | None:
     if provided is None:
         scheme, _, token = request.headers.get("authorization", "").partition(" ")
         provided = token if scheme.lower() == "bearer" else None
-    if provided is not None and key_matches(provided, key):
-        return None
+    if provided is not None:
+        if key_matches(provided, key):
+            return None
+        logger.warning("Admin UI: wrong admin key in a request header from %s", _client(request))
     if _is_htmx(request) or request.method != "GET":
         response = Response(status_code=401, headers={"hx-redirect": "/ui/login"})
         response.headers.update(SECURITY_HEADERS)
         return response
     return _redirect("/ui/login")
+
+
+def _client(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+def _recent_failures(request: Request) -> list[float]:
+    """Timestamps of this client's wrong sign-in keys inside the throttle window."""
+    failures: dict[str, list[float]] | None = getattr(request.app.state, "ui_login_failures", None)
+    if failures is None:
+        failures = {}
+        request.app.state.ui_login_failures = failures
+    if len(failures) > _LOGIN_TRACKED_CLIENTS:
+        failures.clear()
+    cutoff = time.monotonic() - _LOGIN_WINDOW_SEC
+    recent = [stamp for stamp in failures.get(_client(request), []) if stamp > cutoff]
+    failures[_client(request)] = recent
+    return recent
+
+
+async def _read_capped(request: Request, limit: int) -> bytes | None:
+    """The request body, or ``None`` when it is larger than ``limit`` (read is abandoned)."""
+    declared = request.headers.get("content-length", "")
+    if declared.isascii() and declared.isdigit() and int(declared[:12]) > limit:
+        return None
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > limit:
+            return None
+    return bytes(body)
 
 
 def _redirect(location: str) -> Response:
@@ -224,15 +262,22 @@ async def login(request: Request) -> Response:
     if admin_key is None:
         return _render(request, "disabled.html", status=503)
     key = admin_key.get_secret_value()
-    body = await request.body()
-    provided = ""
-    if len(body) <= _MAX_LOGIN_BODY:
-        fields = parse_qs(body.decode("utf-8", "replace"), keep_blank_values=True)
-        provided = fields.get("api_key", [""])[0]
-    if not key_matches(provided, key):
-        logger.warning(
-            "Admin UI sign-in failed from %s", request.client.host if request.client else "?"
+    failures = _recent_failures(request)
+    if len(failures) >= _LOGIN_MAX_FAILURES:
+        return _render(
+            request,
+            "login.html",
+            {"error": "Too many wrong keys. Wait a minute, then try again."},
+            status=429,
         )
+    body = await _read_capped(request, _MAX_LOGIN_BODY)
+    if body is None:
+        return _render(request, "login.html", {"error": "That request is too large."}, status=413)
+    fields = parse_qs(body.decode("utf-8", "replace"), keep_blank_values=True)
+    provided = fields.get("api_key", [""])[0]
+    if not key_matches(provided, key):
+        failures.append(time.monotonic())
+        logger.warning("Admin UI sign-in failed from %s", _client(request))
         return _render(request, "login.html", {"error": "That key is not correct."}, status=401)
     response = _redirect("/ui")
     response.set_cookie(
@@ -268,12 +313,19 @@ async def _overview_context(request: Request) -> dict[str, Any]:
     store = _store(request)
     if store is None:
         return {"state": "off"}
+    # Every open tab polls this. The figures cover 24 hours, so a few seconds of reuse costs
+    # nothing and keeps the aggregate queries off the audit database most of the time.
+    cached: tuple[float, dict[str, Any]] | None = getattr(request.app.state, "ui_overview", None)
+    if cached is not None and time.monotonic() - cached[0] < _OVERVIEW_TTL_SEC:
+        return cached[1]
     try:
         overview = await store.overview()
     except StoreUnavailable as exc:
         logger.warning("Admin UI: audit database unavailable (%s)", exc)
         return {"state": "down"}
-    return {"state": "ok", "overview": overview, "chart": timeline(overview)}
+    context = {"state": "ok", "overview": overview, "chart": timeline(overview)}
+    request.app.state.ui_overview = (time.monotonic(), context)
+    return context
 
 
 @router.get("")
@@ -336,13 +388,18 @@ async def _audit_context(request: Request, *, with_servers: bool) -> dict[str, A
         return {**context, "state": "off"}
     try:
         rows: list[AuditRow] = await store.list_events(**filters, limit=PAGE_SIZE)
-        if with_servers:
-            known = set(await store.servers())
-            known.update(request.app.state.proxy.policy.servers)
-            context["servers"] = sorted(known)
     except StoreUnavailable as exc:
         logger.warning("Admin UI: audit database unavailable (%s)", exc)
         return {**context, "state": "down"}
+    if with_servers:
+        # The filter's choices are a convenience: if listing them fails or is slow on a large
+        # table, offer the servers the policy names and still show the rows.
+        known = set(request.app.state.proxy.policy.servers)
+        try:
+            known.update(await store.servers())
+        except StoreUnavailable as exc:
+            logger.warning("Admin UI: could not list servers seen in the audit log (%s)", exc)
+        context["servers"] = sorted(known)
     context["rows"] = rows
     if len(rows) == PAGE_SIZE:
         context["older_query"] = _query_string(filters, before=rows[-1].id)
@@ -421,8 +478,11 @@ async def policy_reload(request: Request) -> Response:
     try:
         policy: PolicyEngine = request.app.state.proxy.reload_policy()
     except PolicyError as exc:
-        logger.error("Policy reload from the admin UI failed; keeping the current policy: %s", exc)
-        result = {"ok": False, "detail": str(exc)}
+        detail = redact_urls(str(exc))
+        logger.error(
+            "Policy reload from the admin UI failed; keeping the current policy: %s", detail
+        )
+        result = {"ok": False, "detail": detail}
         return _render(request, "_policy_body.html", _policy_context(request, result), status=422)
     result = {
         "ok": True,

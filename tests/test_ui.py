@@ -476,3 +476,94 @@ def test_policy_page_does_not_claim_inspection_without_a_scoring_model(signed_in
     html = signed_in.client.get("/ui/policy").text
     assert "no scoring model is loaded" in html
     assert "Response inspection is on" not in html
+
+
+# ------------------------------------------------- review findings (TASK-202)
+
+
+def test_oversize_login_body_is_refused_without_reading_it_all(ui: Ui) -> None:
+    sent = 0
+
+    def body() -> Iterator[bytes]:
+        nonlocal sent
+        for _ in range(64):
+            sent += 1
+            yield b"a" * 65536
+
+    response = ui.client.post(
+        "/ui/login", content=body(), headers={"content-type": "application/x-www-form-urlencoded"}
+    )
+    assert response.status_code == 413
+    assert "set-cookie" not in response.headers
+
+
+def test_login_with_a_large_declared_length_is_refused(ui: Ui) -> None:
+    response = ui.client.post("/ui/login", content=b"api_key=" + b"a" * 10_000)
+    assert response.status_code == 413
+
+
+def test_reload_error_does_not_show_url_credentials(
+    signed_in: Ui, caplog: pytest.LogCaptureFixture
+) -> None:
+    signed_in.policy_path.write_text(
+        POLICY.replace("http://web.test/mcp", "htps://svc:s3cretpw@web.test/mcp?token=abc123"),
+        encoding="utf-8",
+    )
+    with caplog.at_level("DEBUG"):
+        response = signed_in.client.post("/ui/policy/reload", headers=HX)
+    assert response.status_code == 422
+    assert "s3cretpw" not in response.text and "abc123" not in response.text
+    assert "s3cretpw" not in caplog.text and "abc123" not in caplog.text
+
+
+def test_audit_page_still_lists_rows_when_the_server_list_fails(signed_in: Ui) -> None:
+    async def broken() -> list[str]:
+        raise StoreUnavailable("QueryCanceledError")
+
+    signed_in.store.servers = broken  # type: ignore[method-assign]
+    html = signed_in.client.get("/ui/audit").text
+    assert "block-drop" in html and "not reachable" not in html
+    assert '<option value="web"' in html  # servers named in the policy are still offered
+
+
+def test_overview_is_cached_briefly_across_polls(signed_in: Ui) -> None:
+    calls = 0
+    original = signed_in.store.overview
+
+    async def counting() -> Overview:
+        nonlocal calls
+        calls += 1
+        return await original()
+
+    signed_in.store.overview = counting  # type: ignore[method-assign]
+    for _ in range(5):
+        assert signed_in.client.get("/ui/partials/overview", headers=HX).status_code == 200
+    assert calls == 1
+
+
+def test_overview_failure_is_not_cached(signed_in: Ui) -> None:
+    signed_in.store.fail = True
+    assert "not reachable" in signed_in.client.get("/ui").text
+    signed_in.store.fail = False
+    assert "1,234" in signed_in.client.get("/ui").text
+
+
+def test_missing_row_detail_is_swappable_by_htmx(signed_in: Ui) -> None:
+    response = signed_in.client.get("/ui/audit/999", headers=HX)
+    assert response.status_code == 404 and "not in the audit log" in response.text
+    config = signed_in.client.get("/ui/audit").text
+    assert '{"code":"404","swap":true}' in config.replace("&#34;", '"').replace("&quot;", '"')
+
+
+def test_repeated_wrong_keys_are_throttled(ui: Ui) -> None:
+    for _ in range(10):
+        assert ui.client.post("/ui/login", data={"api_key": "nope"}).status_code == 401
+    locked = ui.client.post("/ui/login", data={"api_key": ADMIN_KEY})
+    assert locked.status_code == 429
+    assert "Too many" in locked.text and "set-cookie" not in locked.headers
+
+
+def test_wrong_header_key_is_logged(ui: Ui, caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level("WARNING"):
+        ui.client.get("/ui", headers={"X-Admin-Api-Key": "guess-123"})
+    assert "wrong admin key" in caplog.text and "guess-123" not in caplog.text
