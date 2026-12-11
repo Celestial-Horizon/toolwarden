@@ -39,9 +39,6 @@ STATIC_DIR = UI_DIR / "static"
 PAGE_SIZE = 100
 _MAX_LOGIN_BODY = 4096
 _OVERVIEW_TTL_SEC = 5.0
-_LOGIN_MAX_FAILURES = 10
-_LOGIN_WINDOW_SEC = 60.0
-_LOGIN_TRACKED_CLIENTS = 2048
 _MAX_POLICY_TEXT = 256 * 1024
 
 SECURITY_HEADERS = {
@@ -194,20 +191,6 @@ def _client(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
-def _recent_failures(request: Request) -> list[float]:
-    """Timestamps of this client's wrong sign-in keys inside the throttle window."""
-    failures: dict[str, list[float]] | None = getattr(request.app.state, "ui_login_failures", None)
-    if failures is None:
-        failures = {}
-        request.app.state.ui_login_failures = failures
-    if len(failures) > _LOGIN_TRACKED_CLIENTS:
-        failures.clear()
-    cutoff = time.monotonic() - _LOGIN_WINDOW_SEC
-    recent = [stamp for stamp in failures.get(_client(request), []) if stamp > cutoff]
-    failures[_client(request)] = recent
-    return recent
-
-
 async def _read_capped(request: Request, limit: int) -> bytes | None:
     """The request body, or ``None`` when it is larger than ``limit`` (read is abandoned)."""
     declared = request.headers.get("content-length", "")
@@ -262,21 +245,12 @@ async def login(request: Request) -> Response:
     if admin_key is None:
         return _render(request, "disabled.html", status=503)
     key = admin_key.get_secret_value()
-    failures = _recent_failures(request)
-    if len(failures) >= _LOGIN_MAX_FAILURES:
-        return _render(
-            request,
-            "login.html",
-            {"error": "Too many wrong keys. Wait a minute, then try again."},
-            status=429,
-        )
     body = await _read_capped(request, _MAX_LOGIN_BODY)
     if body is None:
         return _render(request, "login.html", {"error": "That request is too large."}, status=413)
     fields = parse_qs(body.decode("utf-8", "replace"), keep_blank_values=True)
     provided = fields.get("api_key", [""])[0]
     if not key_matches(provided, key):
-        failures.append(time.monotonic())
         logger.warning("Admin UI sign-in failed from %s", _client(request))
         return _render(request, "login.html", {"error": "That key is not correct."}, status=401)
     response = _redirect("/ui")

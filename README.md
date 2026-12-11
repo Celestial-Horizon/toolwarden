@@ -70,7 +70,10 @@ variable the UI is off and every `/ui` page answers 503.
 
 Signing in sets a cookie that lasts 12 hours and is signed with the admin key, so changing the
 key signs everyone out. The cookie is only marked `Secure` when the UI is reached over HTTPS:
-serve it behind TLS outside local development. The overview and the audit log need
+serve it behind TLS outside local development. Wrong keys are logged but not rate
+limited, and signing out does not revoke a cookie that was copied elsewhere: use a long random
+key, never the placeholder from `docker-compose.yml`, and put rate limiting in front of the
+proxy if `/ui` is reachable from an untrusted network. The overview and the audit log need
 `DATABASE_URL`; the UI reads the audit table through its own small connection pool.
 
 The stylesheet is prebuilt. After changing a template or `src/toolwarden/ui/styles.css`, run

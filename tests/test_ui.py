@@ -555,12 +555,31 @@ def test_missing_row_detail_is_swappable_by_htmx(signed_in: Ui) -> None:
     assert '{"code":"404","swap":true}' in config.replace("&#34;", '"').replace("&quot;", '"')
 
 
-def test_repeated_wrong_keys_are_throttled(ui: Ui) -> None:
-    for _ in range(10):
-        assert ui.client.post("/ui/login", data={"api_key": "nope"}).status_code == 401
-    locked = ui.client.post("/ui/login", data={"api_key": ADMIN_KEY})
-    assert locked.status_code == 429
-    assert "Too many" in locked.text and "set-cookie" not in locked.headers
+def test_wrong_keys_never_lock_out_the_right_key(ui: Ui, caplog: pytest.LogCaptureFixture) -> None:
+    # Everyone behind one load balancer shares an address, so a lockout would let anyone who
+    # can reach the port keep the operator out. Failures are logged instead.
+    with caplog.at_level("WARNING"):
+        for _ in range(30):
+            assert ui.client.post("/ui/login", data={"api_key": "nope"}).status_code == 401
+    assert caplog.text.count("sign-in failed") == 30
+    assert ui.client.post("/ui/login", data={"api_key": ADMIN_KEY}).status_code == 303
+
+
+async def test_capped_read_stops_at_the_limit() -> None:
+    from toolwarden.ui.routes import _read_capped
+
+    class Body:
+        headers: dict[str, str] = {}
+        chunks_read = 0
+
+        async def stream(self):  # type: ignore[no-untyped-def]
+            for _ in range(1000):
+                self.chunks_read += 1
+                yield b"a" * 1024
+
+    body = Body()
+    assert await _read_capped(body, 4096) is None  # type: ignore[arg-type]
+    assert body.chunks_read == 5  # stopped as soon as the limit was passed
 
 
 def test_wrong_header_key_is_logged(ui: Ui, caplog: pytest.LogCaptureFixture) -> None:
