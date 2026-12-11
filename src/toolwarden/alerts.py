@@ -64,6 +64,8 @@ class NullAlerter:
 
 def _escape(text: str, limit: int) -> str:
     """Escape Slack control characters so untrusted text cannot mention users or channels."""
+    # JSON permits lone surrogates, which cannot be encoded as UTF-8 for the HTTP body.
+    text = text.encode("utf-8", "replace").decode("utf-8")
     escaped = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     if len(escaped) > limit:
         escaped = _PARTIAL_ENTITY_RE.sub("", escaped[:limit]) + "…"
@@ -131,9 +133,11 @@ def build_slack_payload(alert: SecurityAlert) -> dict[str, Any]:
 class SlackAlerter:
     """Posts alerts to a Slack incoming webhook in the background.
 
-    Repeats of the same (rule, server, tool) within ``cooldown_sec`` are dropped, so an agent
-    retrying a blocked call in a loop cannot flood the channel. At most ``max_pending`` posts
-    are in flight; alerts beyond that are dropped rather than queued without bound.
+    Repeats of the same (rule, server) within ``cooldown_sec`` are dropped, so an agent
+    retrying a blocked call in a loop cannot flood the channel. The key holds only names the
+    operator defined: the tool name is chosen by the caller and could be rotated to get past
+    the limit. A failed post clears the key, so the next occurrence is tried again. At most
+    ``max_pending`` posts are in flight; alerts beyond that are dropped, not queued.
     """
 
     def __init__(
@@ -150,7 +154,7 @@ class SlackAlerter:
         self._client = client if client is not None else httpx.AsyncClient()
         self._timeout_sec = timeout_sec
         self._max_pending = max_pending
-        self._recent: TTLCache[tuple[str, str, str | None], bool] = TTLCache(
+        self._recent: TTLCache[tuple[str, str], bool] = TTLCache(
             maxsize=1024, ttl=cooldown_sec
         )
         self._tasks: set[asyncio.Task[None]] = set()
@@ -159,7 +163,7 @@ class SlackAlerter:
         self.dropped = 0
 
     def notify(self, alert: SecurityAlert) -> None:
-        key = (alert.rule_id, alert.server, alert.tool)
+        key = (alert.rule_id, alert.server)
         if key in self._recent or len(self._tasks) >= self._max_pending:
             self.dropped += 1
             return
@@ -174,22 +178,21 @@ class SlackAlerter:
         task.add_done_callback(self._tasks.discard)
 
     async def _send(self, alert: SecurityAlert) -> None:
-        # Never log the exception text or the URL: the webhook URL is a credential.
+        # Every outcome ends in ``sent`` or ``failed``. Never log the exception text or the
+        # URL: the webhook URL is a credential and httpx puts it in its messages.
         try:
             response = await self._client.post(
                 self._webhook_url, json=build_slack_payload(alert), timeout=self._timeout_sec
             )
-        except httpx.HTTPError as exc:
-            self.failed += 1
-            logger.error("Slack alert for rule %r failed: %s", alert.rule_id, type(exc).__name__)
-            return
-        if response.is_success:
+            outcome = None if response.is_success else f"HTTP {response.status_code}"
+        except Exception as exc:  # noqa: BLE001 - any error: an alert must not vanish silently
+            outcome = type(exc).__name__
+        if outcome is None:
             self.sent += 1
-        else:
-            self.failed += 1
-            logger.error(
-                "Slack alert for rule %r failed: HTTP %d", alert.rule_id, response.status_code
-            )
+            return
+        self.failed += 1
+        self._recent.pop((alert.rule_id, alert.server), None)
+        logger.error("Slack alert for rule %r failed: %s", alert.rule_id, outcome)
 
     async def aclose(self) -> None:
         """Give in-flight alerts a moment to finish, then cancel the rest."""

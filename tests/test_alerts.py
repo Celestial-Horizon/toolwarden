@@ -171,11 +171,75 @@ async def test_repeated_alert_for_same_rule_server_tool_is_throttled() -> None:
 
     for _ in range(3):
         alerter.notify(make_alert())
-    alerter.notify(make_alert(tool="other_tool"))
+    alerter.notify(make_alert(server="other-server"))
     await alerter.aclose()
 
     assert len(webhook.requests) == 2
     assert alerter.dropped == 2
+
+
+async def test_rotating_the_tool_name_does_not_bypass_the_throttle() -> None:
+    # The caller chooses the tool name; a rule without a tool constraint matches any of them.
+    webhook = Webhook()
+    alerter = webhook.alerter()
+
+    for index in range(50):
+        alerter.notify(make_alert(tool=f"t{index}"))
+    await alerter.aclose()
+
+    assert len(webhook.requests) == 1
+    assert alerter.dropped == 49
+
+
+async def test_failed_send_does_not_suppress_the_next_alert() -> None:
+    answers = [httpx.Response(500), httpx.Response(200)]
+
+    async def flaky(_: httpx.Request) -> httpx.Response:
+        return answers.pop(0)
+
+    webhook = Webhook(flaky)
+    alerter = webhook.alerter()
+    alerter.notify(make_alert())
+    await asyncio.sleep(0.05)
+    alerter.notify(make_alert())
+    await alerter.aclose()
+
+    assert len(webhook.requests) == 2
+    assert alerter.failed == 1 and alerter.sent == 1 and alerter.dropped == 0
+
+
+async def test_unencodable_argument_still_sends_the_alert() -> None:
+    # json.loads accepts a lone surrogate; it cannot be encoded as UTF-8.
+    webhook = Webhook()
+    alerter = webhook.alerter()
+
+    alerter.notify(make_alert(tool="q\ud800", arguments={"x": "\ud800", "sql": "DROP TABLE users"}))
+    await alerter.aclose()
+
+    assert alerter.sent == 1
+    assert "DROP TABLE users" in webhook.requests[0].content.decode()
+
+
+async def test_unexpected_send_error_is_counted_logged_and_not_throttled(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    calls = 0
+
+    async def weird(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        raise ValueError(f"something odd about {WEBHOOK}")
+
+    alerter = Webhook(weird).alerter()
+    with caplog.at_level(logging.ERROR, logger="toolwarden.alerts"):
+        alerter.notify(make_alert())
+        await asyncio.sleep(0.05)
+        alerter.notify(make_alert())
+        await alerter.aclose()
+
+    assert calls == 2 and alerter.failed == 2
+    assert "ValueError" in caplog.text
+    assert "SECRETTOKEN" not in caplog.text
 
 
 async def test_alert_is_sent_again_after_the_cooldown() -> None:
@@ -199,7 +263,7 @@ async def test_pending_alerts_are_capped() -> None:
 
     alerter = Webhook(slow).alerter(max_pending=2)
     for index in range(5):
-        alerter.notify(make_alert(tool=f"tool-{index}"))
+        alerter.notify(make_alert(server=f"server-{index}"))
     assert alerter.dropped == 3
 
     release.set()

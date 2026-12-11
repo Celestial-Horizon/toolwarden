@@ -39,8 +39,8 @@ configuration.
 - `FAILURE_MODE=fail_closed` (default) refuses tool calls while the audit database is
   unreachable; `fail_open` lets them through.
 - A rule with `notify_slack: true` posts an alert to `SLACK_WEBHOOK_URL` in the background
-  (rule, severity, server, tool, redacted arguments, trace id). Repeats of the same rule, server
-  and tool are limited to one alert per minute; a failing webhook never affects the request.
+  (rule, severity, server, tool, redacted arguments, trace id). Repeats of the same rule and
+  server are limited to one alert per minute; a failing webhook never affects the request.
 - Reload the policy without a restart: `kill -HUP <pid>` or
   `curl -X POST -H "X-Admin-Api-Key: $ADMIN_API_KEY" http://localhost:8080/admin/reload-policies`.
   An invalid file is rejected and the current policy stays active.
