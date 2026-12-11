@@ -45,6 +45,7 @@ from toolwarden.policy_engine import PolicyEngine, ServerConfig
 from toolwarden.stream_guard import (
     BLOCK_CODE,
     RULE_GUARDRAIL,
+    RULE_GUARDRAIL_UNAVAILABLE,
     GuardrailBlocked,
     NullScorer,
     ResponseScorer,
@@ -96,6 +97,7 @@ _DROP_REQUEST_HEADERS = _HOP_BY_HOP | {
 }
 _DROP_RESPONSE_HEADERS = _HOP_BY_HOP | {"content-length"}
 _STREAM_OVERLAP_CHARS = 400
+_GUARD_FEED_BYTES = 4096
 _MAX_AUDITED_RESPONSE_BYTES = 1024 * 1024
 
 JsonObject = dict[str, Any]
@@ -300,7 +302,9 @@ class McpProxy:
         return StreamingResponse(
             self._relay(upstream, guard=guard, on_block=partial(self._stream_blocked, call, [])),
             status_code=upstream.status_code,
-            headers=self._response_headers(upstream, call, decoded=guard is not None),
+            headers=self._response_headers(
+                upstream, call, decoded=guard is not None, guarded_sse=guard is not None
+            ),
         )
 
     # ----------------------------------------------------------------- routing
@@ -512,7 +516,9 @@ class McpProxy:
                     on_block=partial(self._stream_blocked, call, verdicts),
                 ),
                 status_code=upstream.status_code,
-                headers=self._response_headers(upstream, call, decoded=guard is not None),
+                headers=self._response_headers(
+                    upstream, call, decoded=guard is not None, guarded_sse=guard is not None
+                ),
             )
 
         try:
@@ -527,7 +533,18 @@ class McpProxy:
         options = self._guard_options(server)
         if options is not None and body:
             try:
-                await scan_text(self._scorer, body.decode("utf-8", "replace"), **options)
+                try:
+                    text = body.decode("utf-8")
+                except UnicodeDecodeError:
+                    # A client may decode this body differently (JSON permits UTF-16/32), so
+                    # scoring a lossy UTF-8 reading would inspect something else.
+                    if not options["fail_open"]:
+                        raise GuardrailBlocked(
+                            score=None, rule_id=RULE_GUARDRAIL_UNAVAILABLE
+                        ) from None
+                    logger.warning("Response body is not UTF-8; not inspected (fail_open)")
+                else:
+                    await scan_text(self._scorer, text, **options)
             except GuardrailBlocked as blocked:
                 reason = self._record_guardrail_block(call, verdicts, blocked)
                 return self._local_reply(
@@ -558,7 +575,9 @@ class McpProxy:
         return {
             "threshold": config.default_threshold,
             "window_chars": config.chunk_size_chars,
-            "overlap_chars": min(_STREAM_OVERLAP_CHARS, config.chunk_size_chars - 1),
+            # 400 of 1800 by default; a smaller configured window keeps the same proportion,
+            # so the step between windows never shrinks to a few characters.
+            "overlap_chars": min(_STREAM_OVERLAP_CHARS, config.chunk_size_chars // 4),
             "fail_open": self._settings.failure_mode is FailureMode.FAIL_OPEN,
         }
 
@@ -608,10 +627,13 @@ class McpProxy:
                     yield chunk
             else:
                 async for chunk in upstream.aiter_bytes():
-                    cleared = await guard.feed(chunk)
-                    if cleared:
-                        relayed(cleared)
-                        yield cleared
+                    # Feed in small pieces: each is released as soon as it is scored, instead
+                    # of the client waiting for a whole large chunk to be scored first.
+                    for start in range(0, len(chunk), _GUARD_FEED_BYTES):
+                        cleared = await guard.feed(chunk[start : start + _GUARD_FEED_BYTES])
+                        if cleared:
+                            relayed(cleared)
+                            yield cleared
                 cleared = await guard.finish()
                 if cleared:
                     relayed(cleared)
@@ -885,12 +907,16 @@ class McpProxy:
         return headers
 
     def _response_headers(
-        self, upstream: httpx.Response, call: _Call, *, decoded: bool
+        self, upstream: httpx.Response, call: _Call, *, decoded: bool, guarded_sse: bool = False
     ) -> dict[str, str]:
         drop = _DROP_RESPONSE_HEADERS | {"content-encoding"} if decoded else _DROP_RESPONSE_HEADERS
         headers = {
             name: value for name, value in upstream.headers.items() if name.lower() not in drop
         }
+        if guarded_sse:
+            # The guard reads the stream as UTF-8 (which SSE requires). Declare exactly that,
+            # so a charset parameter cannot make the client decode it differently.
+            headers["content-type"] = "text/event-stream; charset=utf-8"
         headers[TRACE_HEADER] = str(call.trace_id)
         return headers
 

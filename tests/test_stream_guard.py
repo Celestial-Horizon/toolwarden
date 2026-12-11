@@ -202,10 +202,12 @@ async def test_injection_straddling_a_window_boundary_is_blocked() -> None:
 
 async def test_injection_split_across_two_events_is_blocked() -> None:
     half = len(MARKER) // 2
-    stream = event("progress " + MARKER[:half]) + event(MARKER[half:] + " now")
-    scorer = KeywordScorer(MARKER[:half] + "\n" + MARKER[half:])
+    first, second = event("progress " + MARKER[:half]), event(MARKER[half:] + " now")
+    guard = make_guard(KeywordScorer(MARKER[:half] + "\n" + MARKER[half:]))
+
+    assert await guard.feed(first) == first  # scored and released on its own
     with pytest.raises(GuardrailBlocked):
-        await run(make_guard(scorer), [stream[:40], stream[40:]])
+        await guard.feed(second)  # seen together with the tail of the first event
 
 
 async def test_score_equal_to_threshold_blocks() -> None:
@@ -327,3 +329,50 @@ async def test_scan_text_scorer_failure() -> None:
         await scan_text(BrokenScorer(), "anything", threshold=0.85)
     assert blocked.value.rule_id == "ml-guardrail-unavailable"
     await scan_text(BrokenScorer(), "anything", threshold=0.85, fail_open=True)
+
+
+# ------------------------------------------------- what the client will read
+
+ESCAPED_MARKER = "".join(f"\\u{ord(c):04x}" for c in MARKER)
+
+
+async def test_json_unicode_escapes_are_decoded_before_scoring() -> None:
+    guard = make_guard(KeywordScorer())
+    with pytest.raises(GuardrailBlocked):
+        await guard.feed(event(f'{{"text":"{ESCAPED_MARKER}"}}'))
+
+
+async def test_json_escapes_split_across_chunks_are_decoded() -> None:
+    stream = event(f'{{"text":"{ESCAPED_MARKER} tail"}}')
+    guard = make_guard(KeywordScorer())
+    with pytest.raises(GuardrailBlocked):
+        await run(guard, chunks_of(stream, 1))
+
+
+async def test_simple_json_escapes_and_surrogate_pairs_are_decoded() -> None:
+    scorer = KeywordScorer()
+    stream = event('{"t":"a\\nb\\t\\"q\\" \\\\ \\/ \\ud83d\\ude80 caf\\u00e9"}')
+    assert await run(make_guard(scorer), chunks_of(stream, 5)) == stream  # bytes untouched
+    assert "".join(scorer.windows) == '{"t":"a\nb\t"q" \\ / 🚀 café"}\n'
+
+
+async def test_scan_text_decodes_json_escapes() -> None:
+    with pytest.raises(GuardrailBlocked):
+        await scan_text(KeywordScorer(), f'{{"text":"{ESCAPED_MARKER}"}}', threshold=0.85)
+
+
+async def test_leading_byte_order_mark_does_not_hide_the_first_data_line() -> None:
+    guard = make_guard(KeywordScorer())
+    with pytest.raises(GuardrailBlocked):
+        await guard.feed(b"\xef\xbb\xbf" + f"data: {MARKER}\n\n".encode())
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -0.5, 1.5])
+async def test_out_of_range_score_is_a_scorer_failure(bad: float) -> None:
+    class Odd:
+        async def score(self, text: str) -> float:
+            return bad
+
+    with pytest.raises(GuardrailBlocked) as blocked:
+        await make_guard(Odd()).feed(event(MARKER))
+    assert blocked.value.rule_id == "ml-guardrail-unavailable"

@@ -140,6 +140,7 @@ def create_app(
         )
         app.state.settings = cfg
         app.state.alerts = alert_sink
+        app.state.scorer = scorer
         app.state.proxy = proxy
         app.state.audit = audit_backend
 

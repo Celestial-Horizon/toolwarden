@@ -1210,3 +1210,89 @@ def test_injected_json_error_status_body_is_also_rejected(guarded: Harness) -> N
     )
     response = guarded.call("web", "fetch", {"url": "x"})
     assert_blocked(response, 1, "ml-guardrail")
+
+
+@pytest.mark.parametrize("charset", ["utf-16", "utf-16-le", "utf-7", "utf-8-sig"])
+def test_guarded_stream_is_always_declared_utf8(guarded: Harness, charset: str) -> None:
+    # The client decodes with the declared charset; the guard reads UTF-8. They must agree.
+    stream = ChunkStream(result_event("hello"))
+    guarded.upstream.respond = lambda request: httpx.Response(
+        200, stream=stream, headers={"content-type": f"text/event-stream; charset={charset}"}
+    )
+    response = guarded.call("web", "fetch", {"url": "x"})
+    assert response.headers["content-type"] == "text/event-stream; charset=utf-8"
+
+
+def test_utf16_stream_cannot_smuggle_text_past_the_guard(guarded: Harness) -> None:
+    body = sse_event(json.dumps({"jsonrpc": "2.0", "id": 1, "result": INJECTION})).decode()
+    stream = ChunkStream(body.encode("utf-16-le"))
+    guarded.upstream.respond = lambda request: httpx.Response(
+        200, stream=stream, headers={"content-type": "text/event-stream; charset=utf-16-le"}
+    )
+    response = guarded.call("web", "fetch", {"url": "x"})
+    # Read the way a client honouring the response's declared charset would.
+    assert INJECTION not in response.text
+
+
+def test_escaped_injection_in_a_json_response_is_blocked(guarded: Harness) -> None:
+    escaped = "".join(f"\\u{ord(c):04x}" for c in INJECTION)
+    body = (
+        '{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"' + escaped + '"}]}}'
+    ).encode()
+    guarded.upstream.respond = lambda request: httpx.Response(
+        200, content=body, headers={"content-type": "application/json"}
+    )
+    assert_blocked(guarded.call("web", "fetch", {"url": "x"}), 1, "ml-guardrail")
+
+
+def test_escaped_injection_in_a_stream_is_blocked(guarded: Harness) -> None:
+    escaped = "".join(f"\\u{ord(c):04x}" for c in INJECTION)
+    stream_reply(
+        guarded,
+        sse_event(
+            '{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"'
+            + escaped
+            + '"}]}}'
+        ),
+    )
+    response = guarded.call("web", "fetch", {"url": "x"})
+    assert [name for name, _ in parse_sse(response.content)] == ["error", "message"]
+
+
+def test_json_response_that_is_not_utf8_fails_closed(guarded: Harness) -> None:
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": INJECTION}).encode("utf-16")
+    guarded.upstream.respond = lambda request: httpx.Response(
+        200, content=body, headers={"content-type": "application/json"}
+    )
+    assert_blocked(guarded.call("web", "fetch", {"url": "x"}), 1, "ml-guardrail-unavailable")
+
+
+def test_large_chunk_is_released_in_pieces_not_after_scoring_all_of_it(guarded: Harness) -> None:
+    body = result_event("a" * 60_000 + INJECTION)
+    stream_reply(guarded, body)  # one 60 KB chunk with the injection at the very end
+
+    response = guarded.call("web", "fetch", {"url": "x"})
+
+    assert INJECTION.encode() not in response.content
+    assert len(response.content) > 50_000  # the clean part was forwarded before the block
+
+
+def test_small_window_keeps_a_proportionate_overlap(policy_path: Path) -> None:
+    policy_path.write_text(
+        TEST_POLICY.replace(
+            "default_action: allow", "default_action: allow\nml_guardrail:\n  chunk_size_chars: 401"
+        ),
+        encoding="utf-8",
+    )
+    scorer = KeywordScorer()
+    for harness in build(policy_path, scorer=scorer):
+        json_reply(harness, "x" * 20_000)
+        harness.call("web", "fetch", {"url": "x"})
+    assert len(scorer.windows) < 100
+
+
+def test_app_exposes_the_scorer(policy_path: Path) -> None:
+    scorer = KeywordScorer()
+    app = create_app(make_settings(policy_path), audit=RecordingAudit(), scorer=scorer)
+    with TestClient(app):
+        assert app.state.scorer is scorer

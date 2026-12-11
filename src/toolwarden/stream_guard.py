@@ -16,6 +16,7 @@ from __future__ import annotations
 import codecs
 import json
 import logging
+import math
 import re
 from typing import Any, Protocol
 
@@ -28,6 +29,54 @@ BLOCK_CODE = "BLOCKED_BY_GUARDRAIL"
 _LINE_END_RE = re.compile(r"\r\n|\n|\r")
 _DATA_PREFIX = "data:"
 _CLASSIFY_CHARS = len(_DATA_PREFIX) + 1  # enough to see "data:" and the optional space
+
+
+_ESCAPE_RE = re.compile(r"\\(?:u[0-9a-fA-F]{4}|[^u]|(?:u[0-9a-fA-F]{0,3})?$)")
+_SIMPLE_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f"}
+_BOM = "\ufeff"
+
+
+class _JsonUnescaper:
+    """Incrementally turns JSON string escapes into the characters a client will read.
+
+    MCP payloads are JSON, so ``\\u0049`` in the stream is ``I`` to the model. The scorer must
+    see what the model will see, or an upstream could hide text behind escapes. Escapes are
+    decoded wherever they occur (a backslash is only legal inside a JSON string), and an
+    escape or surrogate pair split across two calls is carried over.
+    """
+
+    def __init__(self) -> None:
+        self._carry = ""
+
+    def feed(self, text: str) -> str:
+        if not self._carry and "\\" not in text:
+            return text
+        text, self._carry = self._carry + text, ""
+        decoded = _ESCAPE_RE.sub(self._replace, text)
+        if decoded and "\ud800" <= decoded[-1] <= "\udbff":
+            # A high surrogate waiting for its other half in the next call.
+            self._carry = decoded[-1] + self._carry
+            decoded = decoded[:-1]
+        return _join_surrogates(decoded)
+
+    def flush(self) -> str:
+        rest, self._carry = self._carry, ""
+        return _join_surrogates(rest)
+
+    def _replace(self, match: re.Match[str]) -> str:
+        escape = match.group(0)
+        if len(escape) == 1 or (escape[1] == "u" and len(escape) < 6):
+            self._carry = escape  # incomplete, at the very end: wait for the rest
+            return ""
+        if escape[1] == "u":
+            return chr(int(escape[2:], 16))  # noqa: FURB166 - the prefix is "\\u", not "0x"
+        return _SIMPLE_ESCAPES.get(escape[1], escape[1])
+
+
+def _join_surrogates(text: str) -> str:
+    if not any("\ud800" <= char <= "\udfff" for char in text):
+        return text
+    return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
 
 
 class ResponseScorer(Protocol):
@@ -93,7 +142,9 @@ class SseGuard:
         self._tail = ""  # the last ``overlap_chars`` of text already scored
         self._pending: list[str] = []  # data text not scored yet
         self._pending_len = 0
+        self._unescaper = _JsonUnescaper()
         self._blocked = False
+        self._at_start = True
 
         # Line parser state.
         self._head = ""  # start of the current line, until it can be classified
@@ -135,6 +186,12 @@ class SseGuard:
     def _parse(self, text: str) -> None:
         if not text:
             return
+        if self._at_start:
+            # SSE parsers drop one leading byte-order mark; classify lines the way they do.
+            self._at_start = False
+            text = text.removeprefix(_BOM)
+            if not text:
+                return
         pos = 1 if self._skip_lf and text[0] == "\n" else 0
         self._skip_lf = text[-1] == "\r"
         for match in _LINE_END_RE.finditer(text, pos):
@@ -176,6 +233,7 @@ class SseGuard:
         self._line_has_chars = False
 
     def _add(self, text: str) -> None:
+        text = self._unescaper.feed(text)
         if text:
             self._pending.append(text)
             self._pending_len += len(text)
@@ -184,6 +242,11 @@ class SseGuard:
 
     async def _clear(self, *, final: bool) -> bytes:
         self._event_ended = False
+        if final:
+            rest = self._unescaper.flush()
+            if rest:
+                self._pending.append(rest)
+                self._pending_len += len(rest)
         if self._pending_len:
             text = self._tail + "".join(self._pending)
             self._pending.clear()
@@ -206,6 +269,8 @@ class SseGuard:
     async def _check(self, window: str) -> None:
         try:
             score = float(await self._scorer.score(window))
+            if not math.isfinite(score) or not 0.0 <= score <= 1.0:
+                raise ValueError(f"scorer returned {score!r}, expected a number in [0, 1]")
         except Exception:
             if self._fail_open:
                 logger.warning("Response scorer failed; letting the window through (fail_open)")

@@ -49,7 +49,10 @@ Responses from servers that are not `trusted` are inspected in 1800-character wi
 overlap by 400. A streamed (SSE) response is forwarded window by window, as soon as each window
 scores below `ml_guardrail.default_threshold`; a window at or above it ends the stream with a
 `BLOCKED_BY_GUARDRAIL` error event followed by an `isError: true` reply. A JSON response is
-scanned whole and replaced by the same `isError: true` reply. The model that does the scoring
+scanned whole and replaced by the same `isError: true` reply. Text is scored as the
+client will read it (JSON escapes decoded). Content up to 400 characters long is always seen
+whole by one window; with a stream, text already forwarded before a later window is flagged
+has reached the client. The model that does the scoring
 is not shipped yet, so until it is, responses are relayed without inspection and the proxy
 enforces request policies only.
 
