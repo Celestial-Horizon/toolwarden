@@ -21,6 +21,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from toolwarden import __version__
+from toolwarden.alerts import AlertSink, NullAlerter, SlackAlerter
 from toolwarden.audit import AuditLogger, NullAuditLogger
 from toolwarden.config import FailureMode, Settings, load_settings
 from toolwarden.plugins import ActionHandlerRegistry
@@ -81,6 +82,7 @@ def create_app(
     *,
     upstream_transport: httpx.AsyncBaseTransport | None = None,
     audit: AuditBackend | None = None,
+    alerts: AlertSink | None = None,
 ) -> FastAPI:
     """Create the ToolWarden application.
 
@@ -117,14 +119,24 @@ def create_app(
             logger.error("Audit database is unreachable; continuing (fail_open): %s", exc)
 
         client = _build_client(cfg, upstream_transport)
+        alert_sink: AlertSink
+        if alerts is not None:
+            alert_sink = alerts
+        elif cfg.slack_webhook_url is not None:
+            alert_sink = SlackAlerter(cfg.slack_webhook_url.get_secret_value())
+            logger.info("Slack alerts are enabled")
+        else:
+            alert_sink = NullAlerter()
         proxy = McpProxy(
             settings=cfg,
             policy=policy,
             registry=ActionHandlerRegistry(),
             client=client,
             audit=audit_backend,
+            alerts=alert_sink,
         )
         app.state.settings = cfg
+        app.state.alerts = alert_sink
         app.state.proxy = proxy
         app.state.audit = audit_backend
 
@@ -152,6 +164,7 @@ def create_app(
         finally:
             if sighup_installed:
                 loop.remove_signal_handler(signal.SIGHUP)
+            await alert_sink.aclose()
             await audit_backend.stop()
             await client.aclose()
 

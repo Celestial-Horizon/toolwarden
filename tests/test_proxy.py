@@ -9,6 +9,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from toolwarden.alerts import AlertSink, NullAlerter, SecurityAlert, SlackAlerter
 from toolwarden.audit import AuditEvent, NullAuditLogger
 from toolwarden.config import Settings
 from toolwarden.main import create_app
@@ -36,6 +37,14 @@ rules:
           regex: "(?i)\\\\bDROP\\\\b"
     action: "block"
     severity: "critical"
+    notify_slack: true
+  - id: "watched"
+    description: "Allowed, but reviewers want to hear about it"
+    match:
+      tool: "watched"
+    action: "allow"
+    severity: "low"
+    notify_slack: true
   - id: "no-env-resource"
     description: "No .env resources"
     match:
@@ -75,6 +84,19 @@ class RecordingAudit(NullAuditLogger):
 
     def log(self, event: AuditEvent) -> None:
         self.events.append(event)
+
+
+class RecordingAlerts(NullAlerter):
+    def __init__(self) -> None:
+        self.alerts: list[SecurityAlert] = []
+
+    def notify(self, alert: SecurityAlert) -> None:
+        self.alerts.append(alert)
+
+
+class ExplodingAlerts(NullAlerter):
+    def notify(self, alert: SecurityAlert) -> None:
+        raise RuntimeError("alert sink bug")
 
 
 class ChunkStream(httpx.AsyncByteStream):
@@ -126,7 +148,14 @@ class Upstream:
 
 
 class Harness:
-    def __init__(self, client: TestClient, upstream: Upstream, audit: RecordingAudit) -> None:
+    def __init__(
+        self,
+        client: TestClient,
+        upstream: Upstream,
+        audit: RecordingAudit,
+        alerts: RecordingAlerts,
+    ) -> None:
+        self.alerts = alerts
         self.client = client
         self.upstream = upstream
         self.audit = audit
@@ -164,16 +193,20 @@ def policy_path(tmp_path: Path) -> Path:
     return path
 
 
-def build(policy_path: Path, **overrides: Any) -> Iterator[Harness]:
+def build(
+    policy_path: Path, *, alerts: AlertSink | None = None, **overrides: Any
+) -> Iterator[Harness]:
     upstream = Upstream()
     audit = RecordingAudit()
+    recording = RecordingAlerts()
     app = create_app(
         make_settings(policy_path, **overrides),
         upstream_transport=httpx.MockTransport(upstream),
         audit=audit,
+        alerts=alerts if alerts is not None else recording,
     )
     with TestClient(app) as client:
-        yield Harness(client, upstream, audit)
+        yield Harness(client, upstream, audit, recording)
 
 
 @pytest.fixture
@@ -807,3 +840,67 @@ def test_admin_api_is_disabled_without_a_key(policy_path: Path) -> None:
         response = harness.client.post("/admin/reload-policies", headers={"X-Admin-Api-Key": ""})
 
         assert response.status_code == 503
+
+
+# -------------------------------------------------------------------- alerts
+
+
+def test_blocked_call_with_notify_slack_raises_an_alert(h: Harness) -> None:
+    response = h.call("db", "query", {"sql": "DROP TABLE users", "password": "hunter2"})
+    assert_blocked(response, 1, "block-drop")
+
+    (alert,) = h.alerts.alerts
+    assert alert.rule_id == "block-drop"
+    assert alert.severity == "critical"
+    assert alert.server == "db"
+    assert alert.tool == "query"
+    assert alert.decision == "BLOCK"
+    assert alert.reason == "No destructive SQL"
+    assert alert.trace_id == response.headers["x-toolwarden-trace-id"]
+    assert alert.arguments == {"sql": "DROP TABLE users", "password": "hunter2"}
+
+
+def test_allow_rule_with_notify_slack_raises_an_alert_and_is_forwarded(h: Harness) -> None:
+    response = h.call("db", "watched", {"x": 1})
+    assert response.json()["result"]["content"][0]["text"] == "ok:tools/call"
+
+    (alert,) = h.alerts.alerts
+    assert alert.rule_id == "watched"
+    assert alert.decision == "ALLOW"
+    assert alert.severity == "low"
+    assert len(h.upstream.requests) == 1
+
+
+def test_rule_without_notify_slack_does_not_alert(h: Harness) -> None:
+    response = h.rpc(
+        "db",
+        {"jsonrpc": "2.0", "id": 1, "method": "resources/read", "params": {"uri": "file:///.env"}},
+    )
+    assert_blocked(response, 1, "no-env-resource")
+    assert h.alerts.alerts == []
+
+
+def test_synthetic_blocks_do_not_alert(h: Harness) -> None:
+    h.call("nope", "query", {"sql": "DROP TABLE users"})  # unknown server
+    h.rpc("db", {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": 7}})
+    h.call("db", "query", {"sql": "SELECT 1"})  # policy default
+    assert h.alerts.alerts == []
+
+
+def test_alert_sink_failure_does_not_affect_the_response(policy_path: Path) -> None:
+    for harness in build(policy_path, alerts=ExplodingAlerts()):
+        response = harness.call("db", "query", {"sql": "DROP TABLE users"})
+        assert_blocked(response, 1, "block-drop")
+
+
+def test_app_without_webhook_uses_null_alerter(policy_path: Path) -> None:
+    app = create_app(make_settings(policy_path), audit=RecordingAudit())
+    with TestClient(app):
+        assert type(app.state.alerts) is NullAlerter
+
+
+def test_app_with_webhook_builds_slack_alerter(policy_path: Path) -> None:
+    settings = make_settings(policy_path, slack_webhook_url="https://hooks.slack.example/T/B/X")
+    app = create_app(settings, audit=RecordingAudit())
+    with TestClient(app):
+        assert isinstance(app.state.alerts, SlackAlerter)

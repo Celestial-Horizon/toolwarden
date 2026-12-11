@@ -36,6 +36,7 @@ from cachetools import TTLCache
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from toolwarden.alerts import AlertSink, NullAlerter, SecurityAlert
 from toolwarden.audit import AuditEvent, AuditSeverity, AuditSink
 from toolwarden.config import FailureMode, Settings
 from toolwarden.plugins import ActionHandlerRegistry
@@ -167,6 +168,8 @@ class _Verdict:
     severity: AuditSeverity = "info"
     tool: str | None = None
     inspected: bool = False
+    notify: bool = False
+    """A matched policy rule with ``notify_slack: true`` decided this message."""
 
 
 class McpProxy:
@@ -180,12 +183,14 @@ class McpProxy:
         registry: ActionHandlerRegistry,
         client: httpx.AsyncClient,
         audit: AuditSink,
+        alerts: AlertSink | None = None,
     ) -> None:
         self._settings = settings
         self._policy = policy
         self._registry = registry
         self._client = client
         self._audit = audit
+        self._alerts: AlertSink = alerts if alerts is not None else NullAlerter()
         # session id -> client label declared at initialize (a label for the audit log only)
         self._session_clients: TTLCache[str, str] = TTLCache(maxsize=10_000, ttl=24 * 3600)
 
@@ -379,6 +384,7 @@ class McpProxy:
             )
 
         decision = policy.evaluate(server.name, tool, arguments)
+        notify = decision.matched and decision.notify_slack
 
         def block(reason: str) -> _Verdict:
             return _Verdict(
@@ -389,6 +395,7 @@ class McpProxy:
                 severity=decision.severity,
                 tool=tool,
                 inspected=True,
+                notify=notify,
             )
 
         try:
@@ -436,9 +443,11 @@ class McpProxy:
         return _Verdict(
             forwarded,
             rule_id=decision.rule_id if decision.matched else None,
+            reason=decision.reason if decision.matched else "",
             severity=decision.severity if decision.matched else "info",
             tool=tool,
             inspected=True,
+            notify=notify,
         )
 
     async def _forward(
@@ -614,6 +623,27 @@ class McpProxy:
                 latency_total_ms=call.elapsed_ms(),
             )
         )
+        if verdict.notify and verdict.rule_id is not None:
+            self._alert(call, verdict)
+
+    def _alert(self, call: _Call, verdict: _Verdict) -> None:
+        params = verdict.message.get("params")
+        arguments = params.get("arguments") if isinstance(params, dict) else None
+        alert = SecurityAlert(
+            rule_id=verdict.rule_id or "",
+            severity=verdict.severity,
+            server=call.server_name,
+            tool=verdict.tool,
+            trace_id=str(call.trace_id),
+            decision="BLOCK" if verdict.blocked else "ALLOW",
+            reason=verdict.reason,
+            agent_id=call.agent_id,
+            arguments=arguments if isinstance(arguments, dict) else None,
+        )
+        try:
+            self._alerts.notify(alert)
+        except Exception:  # a broken alert sink must never break the request
+            logger.exception("Alert sink failed for rule %r", alert.rule_id)
 
     def _audit_responses(
         self, call: _Call, verdicts: list[_Verdict], items: list[Any] | None
