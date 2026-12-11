@@ -22,6 +22,7 @@ Upstream ``text/event-stream`` responses are relayed chunk by chunk without buff
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import time
@@ -41,6 +42,17 @@ from toolwarden.audit import AuditEvent, AuditSeverity, AuditSink
 from toolwarden.config import FailureMode, Settings
 from toolwarden.plugins import ActionHandlerRegistry
 from toolwarden.policy_engine import PolicyEngine, ServerConfig
+from toolwarden.stream_guard import (
+    BLOCK_CODE,
+    RULE_GUARDRAIL,
+    RULE_GUARDRAIL_UNAVAILABLE,
+    GuardrailBlocked,
+    NullScorer,
+    ResponseScorer,
+    SseGuard,
+    blocked_event,
+    scan_text,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +96,8 @@ _DROP_REQUEST_HEADERS = _HOP_BY_HOP | {
     TRACE_HEADER,
 }
 _DROP_RESPONSE_HEADERS = _HOP_BY_HOP | {"content-length"}
+_STREAM_OVERLAP_CHARS = 400
+_GUARD_FEED_BYTES = 4096
 _MAX_AUDITED_RESPONSE_BYTES = 1024 * 1024
 
 JsonObject = dict[str, Any]
@@ -184,6 +198,7 @@ class McpProxy:
         client: httpx.AsyncClient,
         audit: AuditSink,
         alerts: AlertSink | None = None,
+        scorer: ResponseScorer | None = None,
     ) -> None:
         self._settings = settings
         self._policy = policy
@@ -191,6 +206,7 @@ class McpProxy:
         self._client = client
         self._audit = audit
         self._alerts: AlertSink = alerts if alerts is not None else NullAlerter()
+        self._scorer: ResponseScorer = scorer if scorer is not None else NullScorer()
         # session id -> client label declared at initialize (a label for the audit log only)
         self._session_clients: TTLCache[str, str] = TTLCache(maxsize=10_000, ttl=24 * 3600)
 
@@ -282,10 +298,13 @@ class McpProxy:
             return self._json(
                 {"error": f"Upstream MCP server '{server_name}' is unavailable"}, call, status=502
             )
+        guard = self._guard_for(server, upstream)
         return StreamingResponse(
-            self._relay(upstream),
+            self._relay(upstream, guard=guard, on_block=partial(self._stream_blocked, call, [])),
             status_code=upstream.status_code,
-            headers=self._response_headers(upstream, call, decoded=False),
+            headers=self._response_headers(
+                upstream, call, decoded=guard is not None, guarded_sse=guard is not None
+            ),
         )
 
     # ----------------------------------------------------------------- routing
@@ -488,10 +507,18 @@ class McpProxy:
         content_type = upstream.headers.get("content-type", "")
         if content_type.lower().startswith("text/event-stream"):
             self._remember_client(upstream, verdicts)
+            guard = self._guard_for(server, upstream)
             return StreamingResponse(
-                self._relay(upstream, on_complete=partial(self._audit_stream, call, verdicts)),
+                self._relay(
+                    upstream,
+                    on_complete=partial(self._audit_stream, call, verdicts),
+                    guard=guard,
+                    on_block=partial(self._stream_blocked, call, verdicts),
+                ),
                 status_code=upstream.status_code,
-                headers=self._response_headers(upstream, call, decoded=False),
+                headers=self._response_headers(
+                    upstream, call, decoded=guard is not None, guarded_sse=guard is not None
+                ),
             )
 
         try:
@@ -503,6 +530,31 @@ class McpProxy:
             await upstream.aclose()
 
         self._remember_client(upstream, verdicts)
+        options = self._guard_options(server)
+        if options is not None and body:
+            try:
+                try:
+                    text = body.decode("utf-8")
+                except UnicodeDecodeError:
+                    # A client may decode this body differently (JSON permits UTF-16/32), so
+                    # scoring a lossy UTF-8 reading would inspect something else.
+                    if not options["fail_open"]:
+                        raise GuardrailBlocked(
+                            score=None, rule_id=RULE_GUARDRAIL_UNAVAILABLE
+                        ) from None
+                    logger.warning("Response body is not UTF-8; not inspected (fail_open)")
+                else:
+                    await scan_text(self._scorer, text, **options)
+            except GuardrailBlocked as blocked:
+                reason = self._record_guardrail_block(call, verdicts, blocked)
+                return self._local_reply(
+                    call,
+                    messages,
+                    is_batch,
+                    rule_id=blocked.rule_id,
+                    reason=reason,
+                    code=SERVER_ERROR,
+                )
         self._audit_responses(call, verdicts, _parse_json_body(body))
         return Response(
             content=body,
@@ -510,33 +562,171 @@ class McpProxy:
             headers=self._response_headers(upstream, call, decoded=True),
         )
 
+    def _guard_options(self, server: ServerConfig) -> dict[str, Any] | None:
+        """Inspection settings for responses from ``server``; ``None`` means do not inspect."""
+        config = self._policy.document.ml_guardrail
+        if (
+            isinstance(self._scorer, NullScorer)
+            or not config.enabled
+            or not config.scan_untrusted_responses
+            or server.trust_level == "trusted"
+        ):
+            return None
+        return {
+            "threshold": config.default_threshold,
+            "window_chars": config.chunk_size_chars,
+            # 400 of 1800 by default; a smaller configured window keeps the same proportion,
+            # so the step between windows never shrinks to a few characters.
+            "overlap_chars": min(_STREAM_OVERLAP_CHARS, config.chunk_size_chars // 4),
+            "fail_open": self._settings.failure_mode is FailureMode.FAIL_OPEN,
+        }
+
+    def _guard_for(self, server: ServerConfig, upstream: httpx.Response) -> SseGuard | None:
+        """A guard for this upstream SSE stream, or ``None`` when it is not to be inspected."""
+        options = self._guard_options(server)
+        content_type = upstream.headers.get("content-type", "").lower()
+        if options is None or not content_type.startswith("text/event-stream"):
+            return None
+        return SseGuard(self._scorer, **options)
+
     async def _relay(
         self,
         upstream: httpx.Response,
         *,
         on_complete: Callable[[bytes | None], None] | None = None,
+        guard: SseGuard | None = None,
+        on_block: Callable[[GuardrailBlocked, bytes], bytes] | None = None,
     ) -> AsyncIterator[bytes]:
-        """Forward the upstream body chunk by chunk; never holds a chunk back.
+        """Forward the upstream body chunk by chunk, never buffering the whole stream.
+
+        Without a ``guard`` no chunk is held back. With one, each chunk goes through the
+        sliding-window inspector and only what it releases is forwarded; if it blocks, the
+        upstream is closed at once and ``on_block`` supplies the final bytes for the client.
 
         When ``on_complete`` is given, a copy of what was relayed (bounded by
-        ``_MAX_AUDITED_RESPONSE_BYTES``; ``None`` if larger) is handed to it once the stream
-        ends, so streamed responses reach the audit log without delaying the client.
+        ``_MAX_AUDITED_RESPONSE_BYTES``; ``None`` if larger) is handed to it once a stream ends
+        unblocked, so streamed responses reach the audit log without delaying the client.
         """
         copy: bytearray | None = bytearray() if on_complete is not None else None
+        last = b""
+        blocked = False
+
+        def relayed(data: bytes) -> None:
+            nonlocal copy, last
+            last = data[-1:]
+            if copy is not None:
+                if len(copy) + len(data) > _MAX_AUDITED_RESPONSE_BYTES:
+                    copy = None
+                else:
+                    copy += data
+
         try:
-            async for chunk in upstream.aiter_raw():
-                if copy is not None:
-                    if len(copy) + len(chunk) > _MAX_AUDITED_RESPONSE_BYTES:
-                        copy = None
-                    else:
-                        copy += chunk
-                yield chunk
+            if guard is None:
+                async for chunk in upstream.aiter_raw():
+                    relayed(chunk)
+                    yield chunk
+            else:
+                async for chunk in upstream.aiter_bytes():
+                    # Feed in small pieces: each is released as soon as it is scored, instead
+                    # of the client waiting for a whole large chunk to be scored first.
+                    for start in range(0, len(chunk), _GUARD_FEED_BYTES):
+                        cleared = await guard.feed(chunk[start : start + _GUARD_FEED_BYTES])
+                        if cleared:
+                            relayed(cleared)
+                            yield cleared
+                cleared = await guard.finish()
+                if cleared:
+                    relayed(cleared)
+                    yield cleared
+        except GuardrailBlocked as verdict:
+            blocked = True
+            await upstream.aclose()
+            if on_block is not None:
+                yield on_block(verdict, last)
         except httpx.HTTPError as exc:
             logger.warning("Upstream stream ended with an error: %r", exc)
         finally:
             await upstream.aclose()
-            if on_complete is not None:
+            if on_complete is not None and not blocked:
                 on_complete(bytes(copy) if copy is not None else None)
+
+    def _stream_blocked(
+        self, call: _Call, verdicts: list[_Verdict], blocked: GuardrailBlocked, last: bytes
+    ) -> bytes:
+        """Audit a stream the guardrail cut, and build what the client receives instead."""
+        reason = self._record_guardrail_block(call, verdicts, blocked)
+        out = blocked_event(
+            {
+                "error": BLOCK_CODE,
+                "rule_id": blocked.rule_id,
+                "trace_id": str(call.trace_id),
+                "message": reason.removeprefix(f"{BLOCK_CODE}: "),
+            },
+            after=last,
+        )
+        # Answer every request of this POST in-protocol, so the agent's loop carries on.
+        for verdict in verdicts:
+            if not is_request(verdict.message):
+                continue
+            reply = self._rejection(
+                dataclasses.replace(verdict, blocked=True, rule_id=blocked.rule_id, reason=reason)
+            )
+            data = json.dumps(reply, ensure_ascii=False, separators=(",", ":"))
+            out += f"event: message\ndata: {data}\n\n".encode()
+        return out
+
+    def _record_guardrail_block(
+        self, call: _Call, verdicts: list[_Verdict], blocked: GuardrailBlocked
+    ) -> str:
+        """Log, audit and alert on a response the guardrail refused; returns the reason."""
+        if blocked.rule_id == RULE_GUARDRAIL:
+            detail = "the response contained a suspected prompt injection and was withheld"
+        else:
+            detail = "the response could not be inspected and FAILURE_MODE is fail_closed"
+        reason = f"{BLOCK_CODE}: {detail}"
+        pending = [v for v in verdicts if is_request(v.message)]
+        subject = next((v for v in pending if v.inspected), pending[0] if pending else None)
+        method = subject.message.get("method") if subject is not None else None
+        tool = subject.tool if subject is not None else None
+        logger.warning(
+            "Guardrail withheld a response from %s (rule %s, score %s, trace %s)",
+            call.server_name,
+            blocked.rule_id,
+            blocked.score,
+            call.trace_id,
+        )
+        self._audit.log(
+            AuditEvent(
+                trace_id=call.trace_id,
+                session_id=call.session_id,
+                agent_id=call.agent_id,
+                mcp_server=call.server_name,
+                rpc_method=method if isinstance(method, str) else "stream",
+                tool_name=tool,
+                direction="response",
+                payload={"blocked": BLOCK_CODE, "risk_score": blocked.score},
+                decision="BLOCK",
+                matched_rule_id=blocked.rule_id,
+                ml_risk_score=blocked.score,
+                severity="high",
+                latency_total_ms=call.elapsed_ms(),
+            )
+        )
+        alert = SecurityAlert(
+            rule_id=blocked.rule_id,
+            severity="high",
+            server=call.server_name,
+            tool=tool,
+            trace_id=str(call.trace_id),
+            decision="BLOCK",
+            reason=reason,
+            agent_id=call.agent_id,
+        )
+        try:
+            self._alerts.notify(alert)
+        except Exception:  # a broken alert sink must never break the response
+            logger.exception("Alert sink failed for rule %r", alert.rule_id)
+        return reason
 
     def _audit_stream(self, call: _Call, verdicts: list[_Verdict], body: bytes | None) -> None:
         self._audit_responses(call, verdicts, _parse_sse_body(body) if body is not None else None)
@@ -717,12 +907,16 @@ class McpProxy:
         return headers
 
     def _response_headers(
-        self, upstream: httpx.Response, call: _Call, *, decoded: bool
+        self, upstream: httpx.Response, call: _Call, *, decoded: bool, guarded_sse: bool = False
     ) -> dict[str, str]:
         drop = _DROP_RESPONSE_HEADERS | {"content-encoding"} if decoded else _DROP_RESPONSE_HEADERS
         headers = {
             name: value for name, value in upstream.headers.items() if name.lower() not in drop
         }
+        if guarded_sse:
+            # The guard reads the stream as UTF-8 (which SSE requires). Declare exactly that,
+            # so a charset parameter cannot make the client decode it differently.
+            headers["content-type"] = "text/event-stream; charset=utf-8"
         headers[TRACE_HEADER] = str(call.trace_id)
         return headers
 

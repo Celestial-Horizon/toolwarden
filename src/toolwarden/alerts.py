@@ -154,9 +154,7 @@ class SlackAlerter:
         self._client = client if client is not None else httpx.AsyncClient()
         self._timeout_sec = timeout_sec
         self._max_pending = max_pending
-        self._recent: TTLCache[tuple[str, str], bool] = TTLCache(
-            maxsize=1024, ttl=cooldown_sec
-        )
+        self._recent: TTLCache[tuple[str, str], bool] = TTLCache(maxsize=1024, ttl=cooldown_sec)
         self._tasks: set[asyncio.Task[None]] = set()
         self.sent = 0
         self.failed = 0

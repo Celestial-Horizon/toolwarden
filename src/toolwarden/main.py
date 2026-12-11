@@ -28,6 +28,7 @@ from toolwarden.plugins import ActionHandlerRegistry
 from toolwarden.policy_engine import PolicyEngine, PolicyError
 from toolwarden.proxy import McpProxy
 from toolwarden.proxy import router as mcp_router
+from toolwarden.stream_guard import ResponseScorer
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +84,7 @@ def create_app(
     upstream_transport: httpx.AsyncBaseTransport | None = None,
     audit: AuditBackend | None = None,
     alerts: AlertSink | None = None,
+    scorer: ResponseScorer | None = None,
 ) -> FastAPI:
     """Create the ToolWarden application.
 
@@ -134,9 +136,11 @@ def create_app(
             client=client,
             audit=audit_backend,
             alerts=alert_sink,
+            scorer=scorer,
         )
         app.state.settings = cfg
         app.state.alerts = alert_sink
+        app.state.scorer = scorer
         app.state.proxy = proxy
         app.state.audit = audit_backend
 
